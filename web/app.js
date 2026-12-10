@@ -559,7 +559,7 @@ async function renderProps() {
   $app.innerHTML = `
     <div class="panel"><div class="panel-head"><h3>Player props · ${esc(S.weeks.weeks.find((w) => w.week === S.week)?.label || "")}</h3>
       <button id="reset">Reset filters</button></div>
-    <details class="filter-box" ${isMobile() ? "" : "open"}><summary>Filters</summary>
+    <details class="filter-box" ${(S.filtersOpen ?? !isMobile()) ? "open" : ""}><summary>Filters</summary>
     <div class="filters">
       <label>Search player<input id="f-search" value="${esc(f.search)}" placeholder="Name…"></label>
       <label>Game<select id="f-game">${opt("", "All games", f.game)}${P.games.map((g) => opt(g.game_id, g.label, f.game)).join("")}</select></label>
@@ -576,8 +576,8 @@ async function renderProps() {
       <label>Opp vs playstyle rank ≥<input id="f-styleMin" type="number" min="0" max="32" value="${f.styleMin}"></label>
       <label>Min snap % (L3)<input id="f-minSnap" type="number" min="0" max="100" step="5" value="${f.minSnap}"></label>
       <label>Min team implied total<input id="f-minImplied" type="number" step="0.5" value="${esc(f.minImplied)}"></label>
-      <label>Est. odds from (e.g. -300)<input id="f-oddsMin" inputmode="numeric" value="${esc(f.oddsMin)}" placeholder="-300"></label>
-      <label>Est. odds to (e.g. +200)<input id="f-oddsMax" inputmode="numeric" value="${esc(f.oddsMax)}" placeholder="+200"></label>
+      <label>Est. odds from (most favored)<select id="f-oddsMin">${opt("", "Any", f.oddsMin)}${["-1000", "-500", "-400", "-300", "-250", "-200", "-175", "-150", "-130", "-120", "-110", "+100"].map((o) => opt(o, o, f.oddsMin)).join("")}</select></label>
+      <label>Est. odds to (longest)<select id="f-oddsMax">${opt("", "Any", f.oddsMax)}${["-150", "-120", "-110", "+100", "+110", "+120", "+150", "+175", "+200", "+250", "+300", "+400", "+500"].map((o) => opt(o, o, f.oddsMax)).join("")}</select></label>
       <label>Home / away<select id="f-homeAway">${opt("", "Both", f.homeAway)}${opt("home", "Home", f.homeAway)}${opt("away", "Away", f.homeAway)}</select></label>
       <label class="check"><input id="f-hideInj" type="checkbox" ${f.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR</label>
     </div></details>
@@ -601,7 +601,9 @@ async function renderProps() {
   bind("f-minGames", "minGames", true); bind("f-dvpMin", "dvpMin", true); bind("f-styleMin", "styleMin", true);
   bind("f-minSnap", "minSnap", true); bind("f-minImplied", "minImplied"); bind("f-homeAway", "homeAway", false, "change");
   bind("f-hideInj", "hideInj", false, "change");
-  bind("f-oddsMin", "oddsMin"); bind("f-oddsMax", "oddsMax");
+  const fb = document.querySelector(".filter-box");
+  fb.addEventListener("toggle", () => { S.filtersOpen = fb.open; });
+  bind("f-oddsMin", "oddsMin", false, "change"); bind("f-oddsMax", "oddsMax", false, "change");
   document.getElementById("reset").onclick = () => {
     Object.assign(f, { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10", minHit: 0, minGames: 3,
       dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "" });

@@ -30,7 +30,7 @@ def _clean(o):
             return None
         return round(o, 4)
     if isinstance(o, dict):
-        return {str(k): _clean(v) for k, v in o.items()}
+        return {str(k): _clean(v) for k, v in o.items() if not str(k).startswith("_")}
     if isinstance(o, (list, tuple)):
         return [_clean(v) for v in o]
     if hasattr(o, "item"):  # numpy scalar

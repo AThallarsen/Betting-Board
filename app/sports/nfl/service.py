@@ -9,7 +9,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from . import data, players, teams
+from . import data, odds, players, teams
 
 log = logging.getLogger("nfl.service")
 
@@ -218,6 +218,7 @@ class NFLService:
         inj = inj[inj["week"] == week].drop_duplicates("gsis_id", keep="last").set_index("gsis_id") \
             if not inj.empty else pd.DataFrame()
 
+        pri = odds.priors_from_logs(hist) if not hist.empty else None
         rows = []
         for pid, pl in hist.groupby("player_id", sort=False):
             last = pl.iloc[-1]
@@ -282,7 +283,15 @@ class NFLService:
                     if isinstance(nrow, pd.DataFrame):
                         nrow = nrow.iloc[0]
                     actual = _f(nrow[col])
+                ctx = {"dvp": d[0] if d else None, "dvp_lg": d[2] if d else None,
+                       "sty": st["value"] if st else None, "sty_lg": st["lg"] if st else None,
+                       "implied": implied, "spread": spread,
+                       "team_ppg": _f(t.loc[team, "off_ppg"]) if (not t.empty and team in t.index) else None,
+                       "car": float(avg_car), "tgt": float(avg_tgt), "att": float(avg_att)}
+                vals = [x[2] for x in log_rows if x[2] is not None]
                 props_out[key] = {
+                    "model": odds.fit(key, vals, ctx, pri) if pri else None,
+                    "_ctx": ctx,
                     "log": log_rows,
                     "dvp": {"val": round(d[0], 2), "rank": d[1], "lg": round(d[2], 2)} if d else None,
                     "style": st,

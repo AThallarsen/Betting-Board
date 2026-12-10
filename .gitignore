@@ -6,3 +6,4 @@ data_cache/
 .env
 .DS_Store
 site/
+*.zip

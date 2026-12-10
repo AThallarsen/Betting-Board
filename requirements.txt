@@ -1,0 +1,4 @@
+pandas==3.0.5
+pyarrow==26.0.1
+numpy==2.5.3
+requests==2.34.2

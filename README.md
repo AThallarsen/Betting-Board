@@ -1,0 +1,45 @@
+# Edge Board: NFL betting research tool
+
+A web app built on [nflverse](https://github.com/nflverse) data:
+
+- **Games**: every game for a week with spread, moneyline, total, implied team totals, records, and a simple model line with "lean" flags.
+- **Game detail**: one team's offense vs. the other's defense across about 27 metrics with 1-32 ranks (EPA, success rate, explosives, red zone, 3rd down, sacks, pace, PROE…) and a **⇄ switch** button to flip sides. Also: a side-by-side view, biggest mismatches, weekly EPA trend charts, ATS/O-U/fav/dog/home/away betting records, injury reports, earlier meetings, venue/weather/ref/rest, and the game's top props.
+- **Player props**: rushing yards, receiving yards, rush attempts, receptions, passing yards, passing TDs, anytime TD.
+  - Hit rates over L5 / L10 / season at an auto line, at any custom threshold ("40+ in 8/10"), or with the **alt-line finder** (the highest alt rung that clears your hit rate).
+  - **Defense vs. position**: season per-game stats allowed to QB/RB/WR/TE, ranked 1-32 (32 = allows the most).
+  - **Defense vs. playstyle**: each player's usage profile from play-by-play (target depth × field zone, run gap), weighted against how each defense allows production in those zones, ranked 1-32.
+  - Filters: game, team, position, prop, hit-rate window and minimum, minimum games, DvP rank, playstyle rank, snap %, team implied total, home/away, injury status, name search. Columns are sortable, and each row expands to a game-log chart, an alt-line ladder, and a zone-by-zone breakdown.
+  - **Backtest**: pick a past week to see each prop's actual result next to the numbers as they stood before kickoff.
+- **Team rankings**: every metric for all 32 offenses and defenses.
+
+## How it runs
+There is no server. `build_static.py` downloads nflverse data, computes everything, and writes JSON plus the web files into `site/`.
+A GitHub Action (`.github/workflows/deploy.yml`) runs the build every 6 hours and publishes `site/` to GitHub Pages.
+To refresh immediately, open **Actions → Build and deploy → Run workflow**.
+
+### iPhone
+Open the Pages URL in Safari → Share → **Add to Home Screen**. It opens full-screen like an app.
+
+### Run locally
+```bash
+pip install -r requirements.txt
+python build_static.py
+python -m http.server -d site 8000   # open http://localhost:8000
+```
+
+## Layout
+```
+build_static.py              builds site/ (data JSON + web files)
+.github/workflows/deploy.yml scheduled build + GitHub Pages deploy
+app/sports/nfl/data.py       nflverse downloads + cache
+app/sports/nfl/teams.py      team metrics, ranks, ATS/O-U, projection model
+app/sports/nfl/players.py    game logs, DvP, playstyle + defense-vs-playstyle
+app/sports/nfl/service.py    builds the per-week payloads
+web/                         front end (plain HTML/CSS/JS, no build step)
+```
+To add a sport later, create `app/sports/<sport>/` with its own service and add it to `build_static.py`.
+
+## Notes on the data
+- nflverse has game lines (spread/total/moneyline) but **no player-prop lines**, so prop thresholds are set by you or derived from the player's average.
+- Public play-by-play has no pre-snap alignment. "Slot / middle of field" is inferred from target location and depth, not from charted alignment.
+- Every number on a given week uses only games played before that week.

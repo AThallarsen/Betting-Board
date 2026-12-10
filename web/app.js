@@ -1,0 +1,617 @@
+// Edge Board front end. Plain JS, no build step.
+const $app = document.getElementById("app");
+const $week = document.getElementById("weekSelect");
+const S = {
+  sport: "nfl", weeks: null, week: null, view: "games", gameId: null,
+  props: {}, // week -> payload
+  muOffense: null, muMode: "ovd",
+  expanded: new Set(), limit: 150,
+  sort: { key: "score", dir: -1 },
+  rankSide: "off", rankCat: "All", rankSort: { key: "epa_play", dir: 1 },
+  f: { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10",
+       minHit: 0, minGames: 3, dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true,
+       homeAway: "", minImplied: "", search: "" },
+};
+
+// ---------------------------------------------------------------- utils
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Static JSON built by build_static.py. "no-cache" = revalidate so new data shows up right away.
+async function api(path) {
+  const r = await fetch(path, { cache: "no-cache" });
+  if (!r.ok) throw new Error(`${r.status} ${path}`);
+  return r.json();
+}
+const signed = (v, d = 1) => (v == null ? "–" : (v > 0 ? "+" : "") + Number(v).toFixed(d));
+const ml = (v) => (v == null ? "–" : v > 0 ? "+" + v : String(v));
+const pct = (v, d = 0) => (v == null ? "–" : (v * 100).toFixed(d) + "%");
+function fmtMetric(v, f) {
+  if (v == null) return "–";
+  if (f === "pct") return (v * 100).toFixed(1) + "%";
+  if (f === "3f") return v.toFixed(3);
+  if (f === "2f") return v.toFixed(2);
+  return v.toFixed(1);
+}
+// rank -> tint. goodLow=true means rank 1 is good (green).
+function rankStyle(rank, n = 32, goodLow = true) {
+  if (rank == null) return "";
+  let t = (rank - 1) / (n - 1);
+  if (!goodLow) t = 1 - t;
+  const a = Math.abs(t - 0.5) * 0.7 + 0.04;
+  return t < 0.5 ? `background:rgba(10,172,35,${a})` : `background:rgba(220,60,61,${a})`;
+}
+const rankHtml = (rank, n = 32, goodLow = true) =>
+  rank == null ? '<span class="muted">–</span>' : `<span class="rank" style="${rankStyle(rank, n, goodLow)}">${rank}/${n}</span>`;
+// team ranks are already direction-adjusted: 1 = best. Tendency stats (hib null) get no color.
+const teamRank = (rank, hib) => hib === null
+  ? (rank == null ? '<span class="muted">–</span>' : `<span class="rank" style="background:var(--neutral-bg)">${rank}/32</span>`)
+  : rankHtml(rank, 32, true);
+function hitStyle(r) {
+  if (r == null) return "";
+  const t = Math.max(0, Math.min(1, r));
+  if (t >= 0.5) return `background:rgba(10,172,35,${0.1 + (t - 0.5) * 0.8})`;
+  return `background:rgba(220,60,61,${0.1 + (0.5 - t) * 0.6})`;
+}
+function injBadge(inj, roster) {
+  if (roster === "RES") return '<span class="badge ir">IR</span>';
+  if (!inj || !inj.status) return "";
+  const c = inj.status.toLowerCase();
+  const short = { out: "OUT", doubtful: "D", questionable: "Q" }[c] || inj.status;
+  return `<span class="badge ${c}" title="${esc(inj.injury || "")} · ${esc(inj.practice || "")}">${short}</span>`;
+}
+const isMobile = () => window.matchMedia("(max-width: 760px)").matches;
+const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+function kickoff(g) {
+  if (!g.gameday) return "";
+  const d = new Date(g.gameday + "T12:00:00");
+  const day = d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  if (!g.gametime) return day;
+  const [h, m] = g.gametime.split(":").map(Number);
+  return `${day} · ${((h + 11) % 12) + 1}:${String(m).padStart(2, "0")} ${h >= 12 ? "PM" : "AM"} ET`;
+}
+
+// ---------------------------------------------------------------- routing
+function setHash() {
+  let h = `#/${S.view}?week=${S.week}`;
+  if (S.view === "game") h = `#/game/${S.gameId}`;
+  if (location.hash !== h) history.pushState(null, "", h);
+}
+function readHash() {
+  const h = location.hash.replace(/^#\/?/, "");
+  const [path, q] = h.split("?");
+  const params = new URLSearchParams(q || "");
+  const parts = path.split("/");
+  if (parts[0] === "game" && parts[1]) { S.view = "game"; S.gameId = parts[1]; S.week = Number(parts[1].split("_")[1]) || S.week; }
+  else if (["games", "props", "rankings"].includes(parts[0])) S.view = parts[0];
+  if (params.get("week")) S.week = Number(params.get("week"));
+}
+function go(view, extra = {}) { Object.assign(S, { view }, extra); setHash(); render(); }
+window.addEventListener("popstate", () => { readHash(); $week.value = S.week; render(); });
+
+document.querySelectorAll(".main-tabs .tab").forEach((b) => b.addEventListener("click", () => go(b.dataset.view)));
+$week.addEventListener("change", () => {
+  S.week = Number($week.value);
+  if (S.view === "game") S.view = "games";
+  S.f.game = ""; S.expanded.clear();
+  setHash(); render();
+});
+
+async function init() {
+  const sports = [{ key: "nfl", label: "NFL", enabled: true }, { key: "nba", label: "NBA", enabled: false }, { key: "mlb", label: "MLB", enabled: false }];
+  document.getElementById("sportTabs").innerHTML = sports.map((s) =>
+    `<button class="tab ${s.key === S.sport ? "active" : ""}" ${s.enabled ? "" : "disabled title='Coming soon'"}>${s.label}</button>`).join("");
+  S.weeks = await api("data/weeks.json");
+  S.week = S.weeks.current;
+  readHash();
+  $week.innerHTML = S.weeks.weeks.map((w) => `<option value="${w.week}">${w.label}</option>`).join("");
+  $week.value = S.week;
+  document.getElementById("updated").textContent = S.weeks.built_at ? `Data ${S.weeks.built_at}` : "";
+  render();
+}
+
+async function render() {
+  document.querySelectorAll(".main-tabs .tab").forEach((b) =>
+    b.classList.toggle("active", b.dataset.view === S.view || (S.view === "game" && b.dataset.view === "games")));
+  $app.innerHTML = '<div class="loading">Crunching numbers&hellip;</div>';
+  try {
+    if (S.view === "games") await renderGames();
+    else if (S.view === "game") await renderGame();
+    else if (S.view === "props") await renderProps();
+    else if (S.view === "rankings") await renderRankings();
+  } catch (e) {
+    console.error(e);
+    $app.innerHTML = `<div class="panel">Something went wrong: ${esc(e.message)}</div>`;
+  }
+}
+async function getProps(week) {
+  if (!S.props[week]) S.props[week] = await api(`data/w${week}/props.json`);
+  return S.props[week];
+}
+
+// ---------------------------------------------------------------- games list
+async function renderGames() {
+  const games = await api(`data/w${S.week}/games.json`);
+  const label = S.weeks.weeks.find((w) => w.week === S.week)?.label || `Week ${S.week}`;
+  const cards = games.map((g) => {
+    const m = g.market, p = g.proj;
+    const played = g.home_score != null;
+    const teamRow = (t, rec, spread, mlv, imp, score) => `
+      <div class="gc-team"><div class="abbr">${t}<span class="rec">${rec}</span></div>
+        <div class="num">${spread == null ? "–" : signed(spread)}</div>
+        <div class="num">${ml(mlv)}</div>
+        <div class="num ${played ? "score" : ""}">${played ? score : imp ?? "–"}</div></div>`;
+    let edge = "";
+    if (p && m.home_spread != null) {
+      const dS = m.home_spread - p.home_spread; // + means model likes home more than market
+      const side = dS > 0 ? g.home : g.away;
+      const dT = p.total - m.total;
+      edge = `<span>Model: ${g.home} ${signed(p.home_spread)} · O/U ${p.total.toFixed(1)}</span>
+              <span>${Math.abs(dS) >= 1.5 ? `<span class="edge-pill good">Lean ${side} ${Math.abs(dS).toFixed(1)}</span>` : ""}
+              ${Math.abs(dT) >= 2 ? `<span class="edge-pill ${dT > 0 ? "good" : "bad"}">Lean ${dT > 0 ? "Over" : "Under"} ${Math.abs(dT).toFixed(1)}</span>` : ""}</span>`;
+    }
+    return `<div class="game-card" data-id="${g.game_id}">
+      <div class="gc-top"><span>${kickoff(g)}</span><span>${g.div_game ? "Division · " : ""}${esc(g.roof || "")}</span></div>
+      <div class="gc-head"><div></div><div>Spread</div><div>ML</div><div>${played ? "Final" : "Implied"}</div></div>
+      ${teamRow(g.away, g.away_record, m.away_spread, m.away_ml, m.away_implied, g.away_score)}
+      ${teamRow(g.home, g.home_record, m.home_spread, m.home_ml, m.home_implied, g.home_score)}
+      <div class="gc-foot"><span>Total <b class="num">${m.total ?? "–"}</b></span>${edge}</div>
+    </div>`;
+  }).join("");
+  $app.innerHTML = `<div class="panel-head"><h3>${esc(label)} · ${games.length} games</h3>
+    <span class="muted tiny">Lines: nflverse schedule (closing/consensus). Click a game for the full matchup.</span></div>
+    <div class="games">${cards || '<div class="muted">No games this week.</div>'}</div>`;
+  $app.querySelectorAll(".game-card").forEach((c) => c.addEventListener("click", () => go("game", { gameId: c.dataset.id })));
+}
+
+// ---------------------------------------------------------------- game detail
+async function renderGame() {
+  const d = await api(`data/game/${S.gameId}.json`);
+  S.week = d.week; $week.value = d.week;
+  const A = d.away, H = d.home, m = d.market, p = d.proj, v = d.venue;
+  if (![A, H].includes(S.muOffense)) S.muOffense = A;
+  const played = d.home_score != null;
+
+  const chips = [
+    v.stadium && `<span class="chip">${esc(v.stadium)}</span>`,
+    v.roof && `<span class="chip">Roof <b>${esc(v.roof)}</b></span>`,
+    v.surface && `<span class="chip">Surface <b>${esc(v.surface)}</b></span>`,
+    v.temp != null && `<span class="chip">Temp <b>${v.temp}°F</b></span>`,
+    v.wind != null && `<span class="chip">Wind <b>${v.wind} mph</b></span>`,
+    v.div_game && `<span class="chip"><b>Division game</b></span>`,
+    v.referee && `<span class="chip">Ref <b>${esc(v.referee)}</b></span>`,
+    v.away_rest != null && `<span class="chip">Rest ${A} <b>${v.away_rest}d</b> · ${H} <b>${v.home_rest}d</b></span>`,
+    v.away_qb && `<span class="chip">QBs <b>${esc(v.away_qb)}</b> vs <b>${esc(v.home_qb)}</b></span>`,
+  ].filter(Boolean).join("");
+
+  const lineRow = (lab, a, h, ma, mh) => `<tr><td>${lab}</td><td class="num">${a}</td><td class="num">${h}</td><td class="num muted">${ma}</td><td class="num muted">${mh}</td></tr>`;
+  let edgeNote = "";
+  if (p && m.home_spread != null) {
+    const dS = m.home_spread - p.home_spread, dT = p.total - m.total;
+    edgeNote = `<div class="chips" style="margin-top:10px">
+      <span class="edge-pill ${Math.abs(dS) >= 1.5 ? "good" : "neutral"}">Spread: model ${dS > 0 ? H : A} by ${Math.abs(dS).toFixed(1)} pts vs market</span>
+      <span class="edge-pill ${Math.abs(dT) >= 2 ? (dT > 0 ? "good" : "bad") : "neutral"}">Total: model ${dT > 0 ? "over" : "under"} by ${Math.abs(dT).toFixed(1)}</span></div>`;
+  }
+  const linesPanel = `<div class="panel"><h3>Lines, implied totals &amp; model</h3>
+    <table class="lines-table"><tr><th></th><th class="team-a">${A}</th><th class="team-b">${H}</th><th>Model ${A}</th><th>Model ${H}</th></tr>
+    ${lineRow("Spread", signed(m.away_spread), signed(m.home_spread), p ? signed(-p.home_spread) : "–", p ? signed(p.home_spread) : "–")}
+    ${lineRow("Moneyline", ml(m.away_ml), ml(m.home_ml), "", "")}
+    ${lineRow("Win prob (no-vig)", pct(m.away_win_prob, 1), pct(m.home_win_prob, 1), "", "")}
+    ${lineRow("Implied points", m.away_implied ?? "–", m.home_implied ?? "–", p ? p.away_pts : "–", p ? p.home_pts : "–")}
+    ${lineRow("Game total", m.total ?? "–", "", p ? p.total : "–", "")}
+    ${played ? lineRow("<b>Final</b>", `<b>${d.away_score}</b>`, `<b>${d.home_score}</b>`, "", "") : ""}
+    </table>${edgeNote}
+    <div class="note">Model = points-per-drive matchup blended with an EPA/play matchup, +1.5 home field, using games before this week only. It does not know about injuries. Use it as one input, not a pick.</div></div>`;
+
+  $app.innerHTML = `
+    <button class="ghost back" id="back">← All games</button>
+    <div class="panel"><div class="gd-header">
+      <div class="gd-teams"><span class="team-a">${A}</span><span class="muted">@</span><span class="team-b">${H}</span>
+      ${played ? `<span class="muted" style="font-size:18px">${d.away_score}–${d.home_score} Final</span>` : ""}</div>
+      <div class="muted">${kickoff(d)}</div></div>
+      <div class="chips" style="margin-top:12px">${chips}</div></div>
+    <div class="grid2">${linesPanel}<div class="panel" id="keyEdges"></div></div>
+    <div class="panel" id="matchup"></div>
+    <div class="grid2"><div class="panel" id="trend-${A}"></div><div class="panel" id="trend-${H}"></div></div>
+    <div class="grid2"><div class="panel" id="bet-${A}"></div><div class="panel" id="bet-${H}"></div></div>
+    <div class="panel" id="gameProps"><h3>Top props in this game</h3><div class="muted">Loading…</div></div>
+    <div class="grid2"><div class="panel" id="inj-${A}"></div><div class="panel" id="inj-${H}"></div></div>
+    ${d.head_to_head.length ? `<div class="panel"><h3>Earlier meeting(s) this season</h3>${d.head_to_head.map((g) => `<div>Week ${g.week}: ${g.away} @ ${g.home} — ${g.score}</div>`).join("")}</div>` : ""}`;
+  document.getElementById("back").onclick = () => go("games");
+
+  renderKeyEdges(d);
+  renderMatchup(d);
+  for (const t of [A, H]) {
+    const tm = d.teams[t];
+    const color = t === A ? "var(--series-1)" : "var(--series-2)";
+    const tp = document.getElementById(`trend-${t}`);
+    tp.innerHTML = `<h3><span style="color:${color}">${t}</span> EPA/play by week</h3><div class="c"></div>
+      <div class="note">Offense: higher is better. Defense (EPA allowed): lower is better.</div>`;
+    Charts.lines(tp.querySelector(".c"), {
+      series: [
+        { name: "Offense EPA/play", color: "var(--series-1)", points: tm.weekly.map((w) => ({ x: w.week, y: w.off_epa })) },
+        { name: "Defense EPA allowed", color: "var(--series-2)", points: tm.weekly.map((w) => ({ x: w.week, y: w.def_epa })) },
+      ], fmt: (v) => v.toFixed(2),
+    });
+    renderBetting(document.getElementById(`bet-${t}`), t, tm.betting, color);
+    const inj = document.getElementById(`inj-${t}`);
+    const rows = tm.injuries.filter((i) => i.status || /Did Not|Limited/i.test(i.practice || ""));
+    inj.innerHTML = `<h3><span style="color:${color}">${t}</span> injury report</h3>` + (rows.length
+      ? `<table class="data"><tr><th>Player</th><th>Pos</th><th>Status</th><th>Injury</th><th>Practice</th></tr>${rows.map((i) =>
+        `<tr><td>${esc(i.name)}</td><td>${esc(i.pos)}</td><td>${i.status ? injBadge(i) : '<span class="muted">–</span>'}</td><td>${esc(i.injury || "")}</td><td class="muted tiny">${esc(i.practice || "")}</td></tr>`).join("")}</table>`
+      : '<div class="muted">No players listed with a game status or limited practice.</div>');
+  }
+  renderGameProps(d);
+}
+
+function renderKeyEdges(d) {
+  const box = document.getElementById("keyEdges");
+  const big = d.edges.filter((e) => Math.abs(e.edge) >= 12).slice(0, 10);
+  box.innerHTML = `<h3>Biggest mismatches</h3>` + (big.length ? big.map((e) => {
+    const off = e.edge > 0;
+    return `<div style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #262626">
+      <span><b class="${e.offense === d.away ? "team-a" : "team-b"}">${e.offense}</b> offense vs <b class="${e.defense === d.away ? "team-a" : "team-b"}">${e.defense}</b> defense · ${esc(e.label)}</span>
+      <span class="num">${e.off_rank} vs ${e.def_rank} <span class="edge-pill ${off ? "good" : "bad"}">${off ? "▲ Offense" : "▼ Defense"} +${Math.abs(e.edge)}</span></span></div>`;
+  }).join("") : '<div class="muted">No large rank gaps in this matchup.</div>') +
+  `<div class="note">Offense rank 1 = best offense; defense rank 1 = best defense. Gap = defense rank minus offense rank (+ favors the offense).</div>`;
+}
+
+function renderMatchup(d) {
+  const box = document.getElementById("matchup");
+  const A = d.away, H = d.home;
+  const O = S.muOffense, D = O === A ? H : A;
+  const cls = (t) => (t === A ? "team-a" : "team-b");
+  const cats = [...new Set(d.metrics.map((m) => m.cat))];
+  let body = "";
+  if (S.muMode === "ovd") {
+    body = `<table class="data"><tr><th>Metric</th><th class="${cls(O)}">${O} offense</th><th>Rank</th><th class="hide-sm" style="width:28%">Matchup</th><th>Rank</th><th class="${cls(D)}">${D} defense allows</th><th class="hide-sm">League avg</th><th>Edge</th></tr>`;
+    for (const c of cats) {
+      body += `<tr class="cat-row"><td colspan="8">${c}</td></tr>`;
+      for (const mt of d.metrics.filter((x) => x.cat === c)) {
+        const o = d.teams[O].off[mt.key] || {}, df = d.teams[D].def[mt.key] || {};
+        let pill = '<span class="edge-pill neutral">Style</span>', bar = "";
+        if (mt.hib !== null && o.rank != null && df.rank != null) {
+          const e = df.rank - o.rank;
+          pill = e >= 8 ? `<span class="edge-pill good">▲ ${O} O +${e}</span>` : e <= -8 ? `<span class="edge-pill bad">▼ ${D} D +${-e}</span>` : '<span class="edge-pill neutral">Even</span>';
+          const w = Math.min(Math.abs(e) / 31, 1) * 50;
+          bar = `<div class="mu-bar"><div style="position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:#777"></div>
+            <div class="fill" style="${e >= 0 ? `left:50%;width:${w}%;background:var(--good)` : `right:50%;width:${w}%;background:var(--critical)`}"></div></div>`;
+        } else {
+          bar = '<div class="muted tiny" style="text-align:center">tendency</div>';
+        }
+        body += `<tr><td>${esc(mt.label)}</td><td class="num">${fmtMetric(o.v, mt.fmt)}</td><td>${teamRank(o.rank, mt.hib)}</td>
+          <td class="hide-sm">${bar}</td><td>${teamRank(df.rank, mt.hib)}</td><td class="num">${fmtMetric(df.v, mt.fmt)}</td>
+          <td class="num muted hide-sm">${fmtMetric(d.league[mt.key], mt.fmt)}</td><td>${pill}</td></tr>`;
+      }
+    }
+    body += "</table>";
+  } else {
+    body = `<table class="data"><tr><th>Metric</th><th class="team-a">${A} off</th><th class="team-b">${H} off</th><th class="team-a">${A} def</th><th class="team-b">${H} def</th><th>League avg</th></tr>`;
+    for (const c of cats) {
+      body += `<tr class="cat-row"><td colspan="6">${c}</td></tr>`;
+      for (const mt of d.metrics.filter((x) => x.cat === c)) {
+        const cell = (t, side) => { const x = d.teams[t][side][mt.key] || {}; return `<td class="num">${fmtMetric(x.v, mt.fmt)} ${teamRank(x.rank, mt.hib)}</td>`; };
+        body += `<tr><td>${esc(mt.label)}</td>${cell(A, "off")}${cell(H, "off")}${cell(A, "def")}${cell(H, "def")}<td class="num muted">${fmtMetric(d.league[mt.key], mt.fmt)}</td></tr>`;
+      }
+    }
+    body += "</table>";
+  }
+  box.innerHTML = `<div class="panel-head"><h3>${S.muMode === "ovd" ? `<span class="${cls(O)}">${O}</span> offense vs <span class="${cls(D)}">${D}</span> defense` : "Side-by-side team stats"}</h3>
+    <div class="chips">
+      ${S.muMode === "ovd" ? `<button class="primary toggle-btn" id="flip">⇄ Switch to ${D} offense vs ${O} defense</button>` : ""}
+      <button id="mode">${S.muMode === "ovd" ? "Side-by-side view" : "Offense vs defense view"}</button></div></div>
+    <div class="table-scroll">${d.teams[A].games ? body : '<div class="muted">No games played yet this season.</div>'}</div>
+    <div class="note">All stats are season-to-date through the previous week (nflverse play-by-play). Scrimmage plays only; kneels/spikes excluded.
+    Ranks are colored green (good for that unit) to red (bad). "Tendency" stats (pace, pass rate, PROE, aDOT) are ranked highest = 1 and aren't good/bad.</div>`;
+  const flip = document.getElementById("flip");
+  if (flip) flip.onclick = () => { S.muOffense = D; renderMatchup(d); };
+  document.getElementById("mode").onclick = () => { S.muMode = S.muMode === "ovd" ? "sbs" : "ovd"; renderMatchup(d); };
+}
+
+function renderBetting(box, team, b, color) {
+  const strip = (s) => [...(s || "")].map((c) => `<span class="badge" style="background:${c === "W" || c === "O" ? "var(--good-bg)" : c === "P" ? "#444" : "var(--bad-bg)"}">${c}</span>`).join(" ");
+  box.innerHTML = `<h3><span style="color:${color}">${team}</span> betting profile</h3>
+    <div class="chips">
+      <span class="chip">Record <b>${b.record}</b></span><span class="chip">ATS <b>${b.ats}</b></span><span class="chip">O/U <b>${b.ou}</b></span>
+      <span class="chip">Home ATS <b>${b.home_ats ?? "–"}</b></span><span class="chip">Away ATS <b>${b.away_ats ?? "–"}</b></span>
+      <span class="chip">Fav ATS <b>${b.fav_ats ?? "–"}</b></span><span class="chip">Dog ATS <b>${b.dog_ats ?? "–"}</b></span>
+      <span class="chip">Avg margin <b>${signed(b.avg_margin)}</b></span><span class="chip">Avg cover margin <b>${signed(b.avg_ats_margin)}</b></span>
+      <span class="chip">Avg game total <b>${b.avg_total ?? "–"}</b></span></div>
+    <div style="margin:10px 0" class="tiny muted">Last 5 ATS ${strip(b.last5_ats)} &nbsp; Last 5 O/U ${strip(b.last5_ou)}</div>
+    <div class="table-scroll"><table class="data"><tr><th>Wk</th><th>Opp</th><th>Score</th><th>Spread</th><th>ATS</th><th>Total</th><th>O/U</th></tr>
+    ${(b.games || []).map((g) => `<tr><td>${g.week}</td><td>${g.home ? "vs" : "@"} ${g.opp}</td><td class="num">${g.su} ${g.score}</td>
+      <td class="num">${signed(g.spread)}</td><td>${g.ats}</td><td class="num">${g.total ?? "–"} <span class="muted">(${g.total_line ?? "–"})</span></td><td>${g.ou}</td></tr>`).join("")}
+    </table></div>`;
+}
+
+async function renderGameProps(d) {
+  const box = document.getElementById("gameProps");
+  const P = await getProps(d.week);
+  const rows = buildRows(P, { ...S.f, game: d.game_id, team: "", pos: "", prop: "", mode: "auto", minHit: 0, minGames: 3, dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "" });
+  rows.sort((a, b) => b.score - a.score);
+  box.innerHTML = `<div class="panel-head"><h3>Top props in this game (by Edge score)</h3><button class="primary" id="openProps">Open all in Player Props →</button></div>
+    ${propTable(rows.slice(0, 12), P, false)}`;
+  document.getElementById("openProps").onclick = () => { S.f.game = d.game_id; go("props"); };
+  wireTable(box, rows.slice(0, 12), P);
+}
+
+// ---------------------------------------------------------------- props engine
+function autoLine(key, vals) {
+  if (key === "anytime_td") return 0.5;
+  // book-style line: last-10 average rounded down to the nearest .5
+  const avg = mean(vals.slice(-10));
+  if (avg == null) return null;
+  return Math.max(Math.floor(avg) + 0.5, 0.5);
+}
+function hitStats(vals, t) {
+  const h = (arr) => ({ h: arr.filter((v) => v >= t).length, n: arr.length });
+  const l5 = h(vals.slice(-5)), l10 = h(vals.slice(-10)), szn = h(vals);
+  let streak = 0;
+  for (let i = vals.length - 1; i >= 0 && vals[i] >= t; i--) streak++;
+  const r = (x) => (x.n ? x.h / x.n : null);
+  return { l5, l10, szn, r5: r(l5), r10: r(l10), rs: r(szn), streak };
+}
+const displayLine = (key, t, mode) => key === "anytime_td" ? (t <= 1 ? "Anytime" : `${t}+ TDs`) : mode === "auto" ? `o${t}` : `${t}+`;
+
+function buildRows(P, f) {
+  const out = [];
+  const winKey = { l5: "r5", l10: "r10", season: "rs" }[f.window];
+  const q = f.search.trim().toLowerCase();
+  for (const p of P.players) {
+    if (f.game && p.game_id !== f.game) continue;
+    if (f.team && p.team !== f.team) continue;
+    if (f.pos && p.pos !== f.pos) continue;
+    if (q && !p.name.toLowerCase().includes(q)) continue;
+    if (f.hideInj && (p.roster_status === "RES" || ["Out", "Doubtful"].includes(p.injury?.status))) continue;
+    if (f.homeAway === "home" && !p.home) continue;
+    if (f.homeAway === "away" && p.home) continue;
+    if (f.minImplied !== "" && (p.team_implied == null || p.team_implied < Number(f.minImplied))) continue;
+    if (f.minSnap && (p.snap_l3 == null || p.snap_l3 * 100 < f.minSnap)) continue;
+    if (p.games < f.minGames) continue;
+    for (const [key, pr] of Object.entries(p.props)) {
+      if (f.prop && key !== f.prop) continue;
+      const vals = pr.log.map((x) => x[2]);
+      let t, st;
+      if (f.mode === "ladder") {
+        const ladder = [...P.prop_types[key].ladder].reverse();
+        for (const rung of ladder) {
+          const s2 = hitStats(vals, rung);
+          if (s2[winKey] != null && s2[winKey] * 100 >= Math.max(f.minHit, 1)) { t = rung; st = s2; break; }
+        }
+        if (t == null) continue;
+      } else {
+        t = f.mode === "custom" && f.prop && f.threshold !== "" ? Number(f.threshold) : autoLine(key, vals);
+        if (t == null) continue;
+        st = hitStats(vals, t);
+        if (f.minHit && (st[winKey] == null || st[winKey] * 100 < f.minHit)) continue;
+      }
+      const dvpR = pr.dvp?.rank, stR = pr.style?.rank;
+      if (f.dvpMin && (dvpR == null || dvpR < f.dvpMin)) continue;
+      if (f.styleMin && (stR == null || stR < f.styleMin)) continue;
+      const n5 = (x) => (x == null ? 0.5 : x);
+      const score = 100 * (0.35 * n5(st.r10) + 0.2 * n5(st.r5) + 0.2 * n5(st.rs)
+        + 0.15 * (dvpR == null ? 0.5 : (dvpR - 1) / 31) + 0.1 * (stR == null ? 0.5 : (stR - 1) / (pr.style.n_teams - 1)));
+      out.push({ p, key, pr, t, st, vals, score, line: displayLine(key, t, f.mode === "ladder" ? "ladder" : (f.mode === "custom" && f.prop && f.threshold !== "" ? "custom" : "auto")),
+        avg5: mean(vals.slice(-5)), avgS: mean(vals), dvpR, stR,
+        hit: pr.actual == null ? null : pr.actual >= t });
+    }
+  }
+  return out;
+}
+
+const SORTS = {
+  score: (r) => r.score, name: (r) => r.p.name, r5: (r) => r.st.r5 ?? -1, r10: (r) => r.st.r10 ?? -1,
+  rs: (r) => r.st.rs ?? -1, avg5: (r) => (r.avg5 ?? 0) - r.t, dvp: (r) => r.dvpR ?? -1, style: (r) => r.stR ?? -1,
+  snap: (r) => r.p.snap_l3 ?? -1, streak: (r) => r.st.streak, line: (r) => r.t, implied: (r) => r.p.team_implied ?? -1,
+};
+
+function propCards(rows, P) {
+  const hc = (lab, x, r) => `<span class="hit" style="${hitStyle(r)}"><span class="hl">${lab}</span> ${x.h}/${x.n}</span>`;
+  return `<div class="table-scroll cards">${rows.map((r, i) => {
+    const p = r.p, open = S.expanded.has(`${p.id}|${r.key}`);
+    const res = r.pr.actual == null ? "" : `<span class="${r.hit ? "result-hit" : "result-miss"}">Result ${r.pr.actual} ${r.hit ? "✔" : "✖"}</span>`;
+    return `<div class="pcard clickable" data-i="${i}">
+      <div class="pc-top"><div><div class="pl-name">${esc(p.name)} ${injBadge(p.injury, p.roster_status)}</div>
+        <div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}${p.team_implied != null ? ` · TT ${p.team_implied}` : ""}</div></div>
+        <div class="pc-score"><b>${r.score.toFixed(0)}</b><span class="pl-sub">score</span></div></div>
+      <div class="pc-prop">${P.prop_types[r.key].label} <b>${r.line}</b> <span class="muted">avg L5 ${r.avg5 == null ? "–" : r.avg5.toFixed(1)} · szn ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></div>
+      <div class="pc-hits">${hc("L5", r.st.l5, r.st.r5)}${hc("L10", r.st.l10, r.st.r10)}${hc("Szn", r.st.szn, r.st.rs)}</div>
+      <div class="pc-ranks"><span>vs ${p.pos} ${rankHtml(r.dvpR, 32, false)}</span>
+        <span>vs style ${r.pr.style ? rankHtml(r.stR, r.pr.style.n_teams, false) : "–"}</span>
+        <span>snap ${p.snap_l3 == null ? "–" : pct(p.snap_l3)}</span>${res}</div>
+      ${r.pr.style ? `<div class="pl-sub">${esc(r.pr.style.label)}</div>` : ""}
+    </div>${open ? `<div class="detail" data-i="${i}"></div>` : ""}`;
+  }).join("")}</div>`;
+}
+
+function propTable(rows, P, sortable = true) {
+  if (isMobile()) return propCards(rows, P);
+  const hasResults = rows.some((r) => r.pr.actual != null);
+  const th = (k, lab, title = "") => `<th class="${sortable ? "sortable" : ""}" data-sort="${k}" title="${title}">${lab}${sortable && S.sort.key === k ? (S.sort.dir < 0 ? " ▼" : " ▲") : ""}</th>`;
+  const hc = (x, r) => `<span class="hit" style="${hitStyle(r)}">${x.h}/${x.n} · ${r == null ? "–" : Math.round(r * 100) + "%"}</span>`;
+  return `<div class="table-scroll"><table class="data"><tr>
+    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
+    ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
+    ${th("dvp", "Opp vs Pos", "Defense rank vs this position for this stat. 32 = allows the most = best for overs")}
+    ${th("style", "Opp vs Style", "Defense rank vs this player's play style. 32 = most favorable")}
+    ${th("snap", "Snap% L3")}${th("implied", "Team total")}${th("score", "Edge score", "Blend of hit rates (L10 35%, L5 20%, season 20%), DvP 15%, style 10%")}
+    ${hasResults ? "<th>Result</th>" : ""}</tr>
+    ${rows.map((r, i) => {
+      const p = r.p, id = `${p.id}|${r.key}`;
+      const open = S.expanded.has(id);
+      return `<tr class="clickable" data-i="${i}">
+        <td><div class="pl-name">${esc(p.name)} ${injBadge(p.injury, p.roster_status)}</div><div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}</div></td>
+        <td>${P.prop_types[r.key].label}</td><td class="num"><b>${r.line}</b></td>
+        <td>${hc(r.st.l5, r.st.r5)}</td><td>${hc(r.st.l10, r.st.r10)}</td><td>${hc(r.st.szn, r.st.rs)}</td>
+        <td class="num">${r.avg5 == null ? "–" : r.avg5.toFixed(1)} <span class="muted">/ ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></td>
+        <td class="num">${r.st.streak}</td>
+        <td>${rankHtml(r.dvpR, 32, false)}</td>
+        <td>${r.pr.style ? `${rankHtml(r.stR, r.pr.style.n_teams, false)}<div class="pl-sub">${esc(r.pr.style.label)}</div>` : '<span class="muted">–</span>'}</td>
+        <td class="num">${p.snap_l3 == null ? "–" : pct(p.snap_l3)}</td>
+        <td class="num">${p.team_implied ?? "–"}</td>
+        <td class="num"><b>${r.score.toFixed(0)}</b></td>
+        ${hasResults ? `<td class="num">${r.pr.actual == null ? "–" : `<span class="${r.hit ? "result-hit" : "result-miss"}">${r.pr.actual} ${r.hit ? "✔" : "✖"}</span>`}</td>` : ""}
+      </tr>${open ? `<tr class="prop-detail"><td colspan="${hasResults ? 14 : 13}"><div class="detail" data-i="${i}"></div></td></tr>` : ""}`;
+    }).join("")}</table></div>`;
+}
+
+function wireTable(box, rows, P, rerender) {
+  box.querySelectorAll("th.sortable").forEach((h) => h.addEventListener("click", () => {
+    const k = h.dataset.sort;
+    S.sort = { key: k, dir: S.sort.key === k ? -S.sort.dir : -1 };
+    rerender && rerender();
+  }));
+  box.querySelectorAll(".clickable").forEach((tr) => tr.addEventListener("click", () => {
+    const r = rows[Number(tr.dataset.i)];
+    const id = `${r.p.id}|${r.key}`;
+    S.expanded.has(id) ? S.expanded.delete(id) : S.expanded.add(id);
+    if (rerender) rerender();
+    else { // game page: re-render just this table
+      box.querySelector(".table-scroll").outerHTML = propTable(rows, P, false);
+      wireTable(box, rows, P);
+    }
+  }));
+  box.querySelectorAll(".detail").forEach((el) => renderDetail(el, rows[Number(el.dataset.i)], P));
+}
+
+function renderDetail(el, r, P) {
+  const lab = P.prop_types[r.key].label;
+  const ladder = P.prop_types[r.key].ladder;
+  const ladRows = ladder.map((t) => {
+    const s = hitStats(r.vals, t);
+    const c = (x, rr) => `<td><span class="hit" style="${hitStyle(rr)}">${x.h}/${x.n}</span></td>`;
+    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
+  }).join("");
+  const dv = r.pr.dvp, sty = r.pr.style;
+  const prof = r.p.profiles || {};
+  const profLines = ["pass", "recv", "rush"].filter((k) => prof[k]).map((k) => {
+    const x = prof[k];
+    const extra = k === "rush" ? "" : ` · aDOT ${x.adot}`;
+    return `<div><b>${{ pass: "Passing", recv: "Receiving", rush: "Rushing" }[k]}:</b> ${esc(x.label)} <span class="muted">(${x.n} ${k === "rush" ? "carries" : k === "pass" ? "attempts" : "targets"}${extra}${x.scramble_rate != null ? ` · scramble ${pct(x.scramble_rate, 1)}` : ""})</span></div>`;
+  }).join("");
+  const zones = sty ? `<div class="zone-grid" style="margin-top:8px">${sty.zones.map((z) => `
+      <div class="zone"><div class="muted">${esc(z.label)}</div><div class="z-share">${pct(z.share)}</div>
+      <div class="muted">of his ${sty.kind === "rush" ? "carries" : "targets"}</div>
+      <div style="margin-top:4px">${r.p.opp} allows <b>${z.def_rate.toFixed(2)}</b> <span class="muted">(lg ${z.lg_rate.toFixed(2)})</span></div>
+      <div>${rankHtml(z.rank, sty.n_teams, false)}</div></div>`).join("")}</div>` : "";
+  el.innerHTML = `<div class="detail-grid">
+    <div><h3 style="margin:4px 0 8px">${esc(r.p.name)} — ${lab} game log</h3><div class="chart"></div>
+      <div class="note">Green = hit the line (${r.line}). Games with snaps but no stats count as 0. Snap% season ${pct(r.p.snap_season)}, target share L3 ${pct(r.p.tgt_share_l3, 1)} / season ${pct(r.p.tgt_share_season, 1)}.</div>
+      ${profLines ? `<div style="margin-top:10px">${profLines}</div>` : ""}</div>
+    <div><h3 style="margin:4px 0 8px">Alt lines</h3>
+      <table class="data"><tr><th>Threshold</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
+  </div>
+  <div class="detail-grid">
+    <div><h3 style="margin:8px 0">Defense vs playstyle ${sty ? rankHtml(sty.rank, sty.n_teams, false) : ""}</h3>
+      ${sty ? `<div class="muted tiny">${r.p.opp} vs a <b>${esc(sty.label)}</b>, measured by ${esc(sty.metric)}, weighted by this player's usage mix: <b>${sty.value}</b> vs league ${sty.lg}. Per zone:</div>${zones}`
+        : '<div class="muted">Not enough usage yet to profile this player for this prop.</div>'}</div>
+    <div><h3 style="margin:8px 0">Defense vs position ${dv ? rankHtml(dv.rank, 32, false) : ""}</h3>
+      ${dv ? `<div>${r.p.opp} allows <b>${dv.val}</b> ${lab.toLowerCase()} per game to ${r.p.pos}s (league avg ${dv.lg}).</div>` : '<div class="muted">No data.</div>'}
+      <div class="note">Ranks: 32 = allows the most (best for an over), 1 = allows the least.</div></div>
+  </div>`;
+  Charts.gameLog(el.querySelector(".chart"), {
+    games: r.pr.log.map((x) => ({ w: x[0], opp: x[1], v: x[2] })), threshold: r.t, label: lab,
+  });
+}
+
+// ---------------------------------------------------------------- props view
+async function renderProps() {
+  const P = await getProps(S.week);
+  const f = S.f;
+  const teamsList = [...new Set(P.players.map((p) => p.team))].sort();
+  const opt = (v, l, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? "selected" : ""}>${esc(l)}</option>`;
+  const ladderHint = f.prop ? P.prop_types[f.prop].ladder.join(", ") : "";
+  $app.innerHTML = `
+    <div class="panel"><div class="panel-head"><h3>Player props · ${esc(S.weeks.weeks.find((w) => w.week === S.week)?.label || "")}</h3>
+      <button id="reset">Reset filters</button></div>
+    <details class="filter-box" ${isMobile() ? "" : "open"}><summary>Filters</summary>
+    <div class="filters">
+      <label>Search player<input id="f-search" value="${esc(f.search)}" placeholder="Name…"></label>
+      <label>Game<select id="f-game">${opt("", "All games", f.game)}${P.games.map((g) => opt(g.game_id, g.label, f.game)).join("")}</select></label>
+      <label>Team<select id="f-team">${opt("", "All teams", f.team)}${teamsList.map((t) => opt(t, t, f.team)).join("")}</select></label>
+      <label>Position<select id="f-pos">${["", "QB", "RB", "WR", "TE"].map((p) => opt(p, p || "All", f.pos)).join("")}</select></label>
+      <label>Prop type<select id="f-prop">${opt("", "All props", f.prop)}${Object.entries(P.prop_types).map(([k, v]) => opt(k, v.label, f.prop)).join("")}</select></label>
+      <label>Line mode<select id="f-mode">
+        ${opt("auto", "Auto line (L10 average)", f.mode)}${opt("custom", "Custom threshold (X+)", f.mode)}${opt("ladder", "Alt-line finder (best rung)", f.mode)}</select></label>
+      <label>Threshold ${f.prop ? "" : "(pick a prop type)"}<input id="f-threshold" type="number" step="0.5" value="${esc(f.threshold)}" ${f.mode === "custom" && f.prop ? "" : "disabled"} placeholder="${ladderHint ? "e.g. " + P.prop_types[f.prop].ladder[3] : ""}"></label>
+      <label>Hit-rate window<select id="f-window">${opt("l5", "Last 5", f.window)}${opt("l10", "Last 10", f.window)}${opt("season", "Season", f.window)}</select></label>
+      <label>Min hit rate %<input id="f-minHit" type="number" min="0" max="100" step="5" value="${f.minHit}"></label>
+      <label>Min games played<input id="f-minGames" type="number" min="0" value="${f.minGames}"></label>
+      <label>Opp vs position rank ≥<input id="f-dvpMin" type="number" min="0" max="32" value="${f.dvpMin}"></label>
+      <label>Opp vs playstyle rank ≥<input id="f-styleMin" type="number" min="0" max="32" value="${f.styleMin}"></label>
+      <label>Min snap % (L3)<input id="f-minSnap" type="number" min="0" max="100" step="5" value="${f.minSnap}"></label>
+      <label>Min team implied total<input id="f-minImplied" type="number" step="0.5" value="${esc(f.minImplied)}"></label>
+      <label>Home / away<select id="f-homeAway">${opt("", "Both", f.homeAway)}${opt("home", "Home", f.homeAway)}${opt("away", "Away", f.homeAway)}</select></label>
+      <label class="check"><input id="f-hideInj" type="checkbox" ${f.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR</label>
+    </div></details>
+    <div class="note">Line modes: <b>Auto</b> sets a line at each player's last-10 average, rounded to a .5 (≈ where a book would hang it). <b>Custom</b> checks everyone at your number, e.g. Receiving Yards 40 → "40+ in 8/10".
+      <b>Alt-line finder</b> shows the highest alt rung (${ladderHint || "per-prop ladder"}) where the player clears your min hit rate in the chosen window.
+      nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.</div>
+    </div>
+    <div class="panel" id="propsOut"></div>`;
+  const bind = (id, key, num = false, evt = "input") => {
+    const e = document.getElementById(id);
+    e.addEventListener(evt, () => {
+      f[key] = e.type === "checkbox" ? e.checked : num ? (e.value === "" ? 0 : Number(e.value)) : e.value;
+      S.limit = 150;
+      if (["prop", "mode"].includes(key)) { if (key === "prop") f.threshold = ""; renderProps(); } else drawProps(P);
+    });
+  };
+  bind("f-search", "search"); bind("f-game", "game", false, "change"); bind("f-team", "team", false, "change");
+  bind("f-pos", "pos", false, "change"); bind("f-prop", "prop", false, "change"); bind("f-mode", "mode", false, "change");
+  bind("f-threshold", "threshold"); bind("f-window", "window", false, "change"); bind("f-minHit", "minHit", true);
+  bind("f-minGames", "minGames", true); bind("f-dvpMin", "dvpMin", true); bind("f-styleMin", "styleMin", true);
+  bind("f-minSnap", "minSnap", true); bind("f-minImplied", "minImplied"); bind("f-homeAway", "homeAway", false, "change");
+  bind("f-hideInj", "hideInj", false, "change");
+  document.getElementById("reset").onclick = () => {
+    Object.assign(f, { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10", minHit: 0, minGames: 3,
+      dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "" });
+    renderProps();
+  };
+  drawProps(P);
+}
+
+function drawProps(P) {
+  const box = document.getElementById("propsOut");
+  const rows = buildRows(P, S.f);
+  const fn = SORTS[S.sort.key] || SORTS.score;
+  rows.sort((a, b) => { const x = fn(a), y = fn(b); return (x > y ? 1 : x < y ? -1 : 0) * S.sort.dir; });
+  const shown = rows.slice(0, S.limit);
+  const withRes = rows.filter((r) => r.hit != null);
+  const hits = withRes.filter((r) => r.hit).length;
+  const sortSel = isMobile() ? `<select id="m-sort">${[["score", "Edge score"], ["r10", "L10 hit %"], ["r5", "L5 hit %"], ["rs", "Season hit %"], ["dvp", "Opp vs pos"], ["style", "Opp vs style"], ["avg5", "L5 avg − line"], ["streak", "Streak"]]
+    .map(([k, l]) => `<option value="${k}" ${S.sort.key === k ? "selected" : ""}>Sort: ${l}</option>`).join("")}</select>` : "";
+  box.innerHTML = `<div class="summary-bar">${sortSel}<span><b>${rows.length}</b> props match</span>
+    ${withRes.length ? `<span>Backtest for this week: <b>${hits}/${withRes.length}</b> hit (${pct(hits / withRes.length, 1)}). Every number here uses only games before this week.</span>` : ""}
+    <span class="muted">${isMobile() ? "Tap a card" : "Click a row"} for the game log, alt lines, and the playstyle breakdown.</span></div>
+    ${propTable(shown, P)}
+    ${rows.length > S.limit ? `<div style="text-align:center;margin-top:12px"><button id="more">Show more (${rows.length - S.limit} left)</button></div>` : ""}`;
+  wireTable(box, shown, P, () => drawProps(P));
+  const ms = document.getElementById("m-sort");
+  if (ms) ms.onchange = () => { S.sort = { key: ms.value, dir: -1 }; drawProps(P); };
+  const more = document.getElementById("more");
+  if (more) more.onclick = () => { S.limit += 150; drawProps(P); };
+}
+
+// ---------------------------------------------------------------- rankings
+async function renderRankings() {
+  const R = await api(`data/w${S.week}/rankings.json`);
+  if (!R.teams.length) { $app.innerHTML = '<div class="panel">No games played yet.</div>'; return; }
+  const cats = ["All", ...new Set(R.metrics.map((m) => m.cat))];
+  const ms = R.metrics.filter((m) => S.rankCat === "All" || m.cat === S.rankCat);
+  const side = S.rankSide;
+  const sk = S.rankSort.key;
+  const rows = [...R.teams].sort((a, b) => ((a[side][sk]?.rank ?? 99) - (b[side][sk]?.rank ?? 99)) * S.rankSort.dir);
+  $app.innerHTML = `<div class="panel"><div class="panel-head"><h3>Team rankings (through week ${S.week - 1})</h3>
+    <div class="chips"><select id="rk-side"><option value="off" ${side === "off" ? "selected" : ""}>Offense</option><option value="def" ${side === "def" ? "selected" : ""}>Defense (allowed)</option></select>
+    <select id="rk-cat">${cats.map((c) => `<option ${c === S.rankCat ? "selected" : ""}>${c}</option>`).join("")}</select></div></div>
+    <div class="table-scroll"><table class="data"><tr><th>Team</th>${ms.map((m) => `<th class="sortable" data-k="${m.key}">${esc(m.label)}${sk === m.key ? (S.rankSort.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr>
+    ${rows.map((t) => `<tr><td><b>${t.team}</b></td>${ms.map((m) => { const x = t[side][m.key] || {}; return `<td class="num">${fmtMetric(x.v, m.fmt)} ${teamRank(x.rank, m.hib)}</td>`; }).join("")}</tr>`).join("")}
+    </table></div><div class="note">Click a column to sort by its rank. Rank 1 = best for that unit (for defense: allows the least).</div></div>`;
+  document.getElementById("rk-side").onchange = (e) => { S.rankSide = e.target.value; renderRankings(); };
+  document.getElementById("rk-cat").onchange = (e) => { S.rankCat = e.target.value; renderRankings(); };
+  $app.querySelectorAll("th.sortable").forEach((h) => h.onclick = () => {
+    S.rankSort = { key: h.dataset.k, dir: S.rankSort.key === h.dataset.k ? -S.rankSort.dir : 1 }; renderRankings();
+  });
+}
+
+init().catch((e) => { $app.innerHTML = `<div class="panel">Failed to start: ${esc(e.message)}</div>`; });

@@ -52,6 +52,14 @@ def main():
     if OUT.exists():
         shutil.rmtree(OUT)
     shutil.copytree(ROOT / "web", OUT)
+    # Version-stamp the CSS/JS links so phones (home-screen apps cache hard)
+    # always pick up new code after a rebuild.
+    ver = time.strftime("%Y%m%d%H%M", time.gmtime())
+    idx = OUT / "index.html"
+    html = idx.read_text()
+    for f in ("styles.css", "charts.js", "app.js"):
+        html = html.replace(f'"{f}"', f'"{f}?v={ver}"')
+    idx.write_text(html)
     data = OUT / "data"
 
     weeks = svc.weeks()

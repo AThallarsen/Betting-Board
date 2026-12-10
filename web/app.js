@@ -58,8 +58,9 @@ function injBadge(inj, roster) {
   const short = { out: "OUT", doubtful: "D", questionable: "Q" }[c] || inj.status;
   return `<span class="badge ${c}" title="${esc(inj.injury || "")} · ${esc(inj.practice || "")}">${short}</span>`;
 }
-// Rough odds estimate: the player's L10 average = even odds (+100). Lines below it
-// get favorite odds, lines above get plus odds, scaled by how much his games vary.
+// Rough odds estimate: a weighted average (50% L5, 30% L10, 20% season) = even
+// odds (+100). Lines below it get favorite odds, lines above get plus odds,
+// scaled by how much his last 10 games vary.
 const stdev = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / Math.max(a.length - 1, 1)); };
 function normCdf(z) { const t = 1 / (1 + 0.3275911 * Math.abs(z / Math.SQRT2));
   const e = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z * z) / 2);
@@ -67,7 +68,7 @@ function normCdf(z) { const t = 1 / (1 + 0.3275911 * Math.abs(z / Math.SQRT2));
 function estProb(key, vals, t) {
   const v = vals.slice(-10);
   if (!v.length) return null;
-  const mu = mean(v);
+  const mu = 0.5 * mean(vals.slice(-5)) + 0.3 * mean(v) + 0.2 * mean(vals);
   let p;
   if (key === "anytime_td" || key === "pass_tds") { // TDs: Poisson around the average
     const k = Math.ceil(t - 1e-9), lam = Math.max(mu, 0.02);
@@ -465,7 +466,7 @@ function propTable(rows, P, sortable = true) {
   const th = (k, lab, title = "") => `<th class="${sortable ? "sortable" : ""}" data-sort="${k}" title="${title}">${lab}${sortable && S.sort.key === k ? (S.sort.dir < 0 ? " ▼" : " ▲") : ""}</th>`;
   const hc = (x, r) => `<span class="hit" style="${hitStyle(r)}">${x.h}/${x.n} · ${r == null ? "–" : Math.round(r * 100) + "%"}</span>`;
   return `<div class="table-scroll"><table class="data"><tr>
-    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: L10 average = +100. Lower lines are more favored.")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
+    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: weighted avg (50% L5, 30% L10, 20% season) = +100. Lower lines are more favored.")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
     ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
     ${th("dvp", "Opp vs Pos", "Defense rank vs this position for this stat. 32 = allows the most = best for overs")}
     ${th("style", "Opp vs Style", "Defense rank vs this player's play style. 32 = most favorable")}
@@ -584,7 +585,7 @@ async function renderProps() {
     <div class="note">Line modes: <b>Auto</b> sets a line at each player's last-10 average, rounded to a .5 (≈ where a book would hang it). <b>Custom</b> checks everyone at your number, e.g. Receiving Yards 40 → "40+ in 8/10".
       <b>Alt-line finder</b> shows the highest alt rung (${ladderHint || "per-prop ladder"}) where the player clears your min hit rate in the chosen window.
       nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.
-      <b>Est. odds</b> are rough: the player's L10 average is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.</div>
+      <b>Est. odds</b> are rough: a weighted average (50% last 5, 30% last 10, 20% season) is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.</div>
     </div>
     <div class="panel" id="propsOut"></div>`;
   const bind = (id, key, num = false, evt = "input") => {

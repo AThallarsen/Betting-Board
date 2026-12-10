@@ -10,7 +10,7 @@ const S = {
   rankSide: "off", rankCat: "All", rankSort: { key: "epa_play", dir: 1 },
   f: { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10",
        minHit: 0, minGames: 3, dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true,
-       homeAway: "", minImplied: "", search: "" },
+       homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "" },
 };
 
 // ---------------------------------------------------------------- utils
@@ -57,6 +57,38 @@ function injBadge(inj, roster) {
   const c = inj.status.toLowerCase();
   const short = { out: "OUT", doubtful: "D", questionable: "Q" }[c] || inj.status;
   return `<span class="badge ${c}" title="${esc(inj.injury || "")} · ${esc(inj.practice || "")}">${short}</span>`;
+}
+// Rough odds estimate: the player's L10 average = even odds (+100). Lines below it
+// get favorite odds, lines above get plus odds, scaled by how much his games vary.
+const stdev = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / Math.max(a.length - 1, 1)); };
+function normCdf(z) { const t = 1 / (1 + 0.3275911 * Math.abs(z / Math.SQRT2));
+  const e = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z * z) / 2);
+  return z >= 0 ? (1 + e) / 2 : (1 - e) / 2; }
+function estProb(key, vals, t) {
+  const v = vals.slice(-10);
+  if (!v.length) return null;
+  const mu = mean(v);
+  let p;
+  if (key === "anytime_td" || key === "pass_tds") { // TDs: Poisson around the average
+    const k = Math.ceil(t - 1e-9), lam = Math.max(mu, 0.02);
+    let term = Math.exp(-lam), cdf = 0;
+    for (let i = 0; i < k; i++) { cdf += term; term *= lam / (i + 1); }
+    p = 1 - cdf;
+  } else {
+    const sd = Math.max(stdev(v), 0.3 * Math.max(mu, 1), 1);
+    p = 1 - normCdf((t - mu) / sd);
+  }
+  return Math.min(Math.max(p, 0.01), 0.99);
+}
+const toAmerican = (p) => (p >= 0.5 ? -Math.round((100 * p) / (1 - p) / 5) * 5 : Math.round((100 * (1 - p)) / p / 5) * 5);
+const fmtOdds = (o) => (o == null ? "–" : o > 0 ? "+" + o : String(o));
+const oddsProb = (o) => (o < 0 ? -o / (-o + 100) : 100 / (o + 100)); // American -> implied probability
+function oddsOk(odds, f) {
+  if (odds == null) return true;
+  const p = oddsProb(odds);
+  if (f.oddsMin !== "" && !isNaN(Number(f.oddsMin)) && p > oddsProb(Number(f.oddsMin)) + 1e-9) return false; // more favored than allowed
+  if (f.oddsMax !== "" && !isNaN(Number(f.oddsMax)) && p < oddsProb(Number(f.oddsMax)) - 1e-9) return false; // longer than allowed
+  return true;
 }
 const isMobile = () => window.matchMedia("(max-width: 760px)").matches;
 const median = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -375,7 +407,8 @@ function buildRows(P, f) {
         const ladder = [...P.prop_types[key].ladder].reverse();
         for (const rung of ladder) {
           const s2 = hitStats(vals, rung);
-          if (s2[winKey] != null && s2[winKey] * 100 >= Math.max(f.minHit, 1)) { t = rung; st = s2; break; }
+          const o2 = toAmerican(estProb(key, vals, rung));
+          if (s2[winKey] != null && s2[winKey] * 100 >= Math.max(f.minHit, 1) && oddsOk(o2, f)) { t = rung; st = s2; break; }
         }
         if (t == null) continue;
       } else {
@@ -384,6 +417,9 @@ function buildRows(P, f) {
         st = hitStats(vals, t);
         if (f.minHit && (st[winKey] == null || st[winKey] * 100 < f.minHit)) continue;
       }
+      const ep = estProb(key, vals, t);
+      const odds = ep == null ? null : toAmerican(ep);
+      if (!oddsOk(odds, f)) continue;
       const dvpR = pr.dvp?.rank, stR = pr.style?.rank;
       if (f.dvpMin && (dvpR == null || dvpR < f.dvpMin)) continue;
       if (f.styleMin && (stR == null || stR < f.styleMin)) continue;
@@ -391,7 +427,7 @@ function buildRows(P, f) {
       const score = 100 * (0.35 * n5(st.r10) + 0.2 * n5(st.r5) + 0.2 * n5(st.rs)
         + 0.15 * (dvpR == null ? 0.5 : (dvpR - 1) / 31) + 0.1 * (stR == null ? 0.5 : (stR - 1) / (pr.style.n_teams - 1)));
       out.push({ p, key, pr, t, st, vals, score, line: displayLine(key, t, f.mode === "ladder" ? "ladder" : (f.mode === "custom" && f.prop && f.threshold !== "" ? "custom" : "auto")),
-        avg5: mean(vals.slice(-5)), avgS: mean(vals), dvpR, stR,
+        avg5: mean(vals.slice(-5)), avgS: mean(vals), dvpR, stR, odds, ep,
         hit: pr.actual == null ? null : pr.actual >= t });
     }
   }
@@ -399,7 +435,7 @@ function buildRows(P, f) {
 }
 
 const SORTS = {
-  score: (r) => r.score, name: (r) => r.p.name, r5: (r) => r.st.r5 ?? -1, r10: (r) => r.st.r10 ?? -1,
+  score: (r) => r.score, name: (r) => r.p.name, odds: (r) => r.ep ?? -1, r5: (r) => r.st.r5 ?? -1, r10: (r) => r.st.r10 ?? -1,
   rs: (r) => r.st.rs ?? -1, avg5: (r) => (r.avg5 ?? 0) - r.t, dvp: (r) => r.dvpR ?? -1, style: (r) => r.stR ?? -1,
   snap: (r) => r.p.snap_l3 ?? -1, streak: (r) => r.st.streak, line: (r) => r.t, implied: (r) => r.p.team_implied ?? -1,
 };
@@ -413,7 +449,7 @@ function propCards(rows, P) {
       <div class="pc-top"><div><div class="pl-name">${esc(p.name)} ${injBadge(p.injury, p.roster_status)}</div>
         <div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}${p.team_implied != null ? ` · TT ${p.team_implied}` : ""}</div></div>
         <div class="pc-score"><b>${r.score.toFixed(0)}</b><span class="pl-sub">score</span></div></div>
-      <div class="pc-prop">${P.prop_types[r.key].label} <b>${r.line}</b> <span class="muted">avg L5 ${r.avg5 == null ? "–" : r.avg5.toFixed(1)} · szn ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></div>
+      <div class="pc-prop">${P.prop_types[r.key].label} <b>${r.line}</b> <b>${fmtOdds(r.odds)}</b> <span class="muted">avg L5 ${r.avg5 == null ? "–" : r.avg5.toFixed(1)} · szn ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></div>
       <div class="pc-hits">${hc("L5", r.st.l5, r.st.r5)}${hc("L10", r.st.l10, r.st.r10)}${hc("Szn", r.st.szn, r.st.rs)}</div>
       <div class="pc-ranks"><span>vs ${p.pos} ${rankHtml(r.dvpR, 32, false)}</span>
         <span>vs style ${r.pr.style ? rankHtml(r.stR, r.pr.style.n_teams, false) : "–"}</span>
@@ -429,7 +465,7 @@ function propTable(rows, P, sortable = true) {
   const th = (k, lab, title = "") => `<th class="${sortable ? "sortable" : ""}" data-sort="${k}" title="${title}">${lab}${sortable && S.sort.key === k ? (S.sort.dir < 0 ? " ▼" : " ▲") : ""}</th>`;
   const hc = (x, r) => `<span class="hit" style="${hitStyle(r)}">${x.h}/${x.n} · ${r == null ? "–" : Math.round(r * 100) + "%"}</span>`;
   return `<div class="table-scroll"><table class="data"><tr>
-    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
+    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: L10 average = +100. Lower lines are more favored.")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
     ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
     ${th("dvp", "Opp vs Pos", "Defense rank vs this position for this stat. 32 = allows the most = best for overs")}
     ${th("style", "Opp vs Style", "Defense rank vs this player's play style. 32 = most favorable")}
@@ -440,7 +476,7 @@ function propTable(rows, P, sortable = true) {
       const open = S.expanded.has(id);
       return `<tr class="clickable" data-i="${i}">
         <td><div class="pl-name">${esc(p.name)} ${injBadge(p.injury, p.roster_status)}</div><div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}</div></td>
-        <td>${P.prop_types[r.key].label}</td><td class="num"><b>${r.line}</b></td>
+        <td>${P.prop_types[r.key].label}</td><td class="num"><b>${r.line}</b></td><td class="num">${fmtOdds(r.odds)}</td>
         <td>${hc(r.st.l5, r.st.r5)}</td><td>${hc(r.st.l10, r.st.r10)}</td><td>${hc(r.st.szn, r.st.rs)}</td>
         <td class="num">${r.avg5 == null ? "–" : r.avg5.toFixed(1)} <span class="muted">/ ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></td>
         <td class="num">${r.st.streak}</td>
@@ -450,7 +486,7 @@ function propTable(rows, P, sortable = true) {
         <td class="num">${p.team_implied ?? "–"}</td>
         <td class="num"><b>${r.score.toFixed(0)}</b></td>
         ${hasResults ? `<td class="num">${r.pr.actual == null ? "–" : `<span class="${r.hit ? "result-hit" : "result-miss"}">${r.pr.actual} ${r.hit ? "✔" : "✖"}</span>`}</td>` : ""}
-      </tr>${open ? `<tr class="prop-detail"><td colspan="${hasResults ? 14 : 13}"><div class="detail" data-i="${i}"></div></td></tr>` : ""}`;
+      </tr>${open ? `<tr class="prop-detail"><td colspan="${hasResults ? 15 : 14}"><div class="detail" data-i="${i}"></div></td></tr>` : ""}`;
     }).join("")}</table></div>`;
 }
 
@@ -479,7 +515,7 @@ function renderDetail(el, r, P) {
   const ladRows = ladder.map((t) => {
     const s = hitStats(r.vals, t);
     const c = (x, rr) => `<td><span class="hit" style="${hitStyle(rr)}">${x.h}/${x.n}</span></td>`;
-    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
+    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td><td class="num">${fmtOdds(toAmerican(estProb(r.key, r.vals, t)))}</td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
   }).join("");
   const dv = r.pr.dvp, sty = r.pr.style;
   const prof = r.p.profiles || {};
@@ -498,7 +534,7 @@ function renderDetail(el, r, P) {
       <div class="note">Green = hit the line (${r.line}). Games with snaps but no stats count as 0. Snap% season ${pct(r.p.snap_season)}, target share L3 ${pct(r.p.tgt_share_l3, 1)} / season ${pct(r.p.tgt_share_season, 1)}.</div>
       ${profLines ? `<div style="margin-top:10px">${profLines}</div>` : ""}</div>
     <div><h3 style="margin:4px 0 8px">Alt lines</h3>
-      <table class="data"><tr><th>Threshold</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
+      <table class="data"><tr><th>Threshold</th><th>Est. odds</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
   </div>
   <div class="detail-grid">
     <div><h3 style="margin:8px 0">Defense vs playstyle ${sty ? rankHtml(sty.rank, sty.n_teams, false) : ""}</h3>
@@ -540,12 +576,15 @@ async function renderProps() {
       <label>Opp vs playstyle rank ≥<input id="f-styleMin" type="number" min="0" max="32" value="${f.styleMin}"></label>
       <label>Min snap % (L3)<input id="f-minSnap" type="number" min="0" max="100" step="5" value="${f.minSnap}"></label>
       <label>Min team implied total<input id="f-minImplied" type="number" step="0.5" value="${esc(f.minImplied)}"></label>
+      <label>Est. odds from (e.g. -300)<input id="f-oddsMin" inputmode="numeric" value="${esc(f.oddsMin)}" placeholder="-300"></label>
+      <label>Est. odds to (e.g. +200)<input id="f-oddsMax" inputmode="numeric" value="${esc(f.oddsMax)}" placeholder="+200"></label>
       <label>Home / away<select id="f-homeAway">${opt("", "Both", f.homeAway)}${opt("home", "Home", f.homeAway)}${opt("away", "Away", f.homeAway)}</select></label>
       <label class="check"><input id="f-hideInj" type="checkbox" ${f.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR</label>
     </div></details>
     <div class="note">Line modes: <b>Auto</b> sets a line at each player's last-10 average, rounded to a .5 (≈ where a book would hang it). <b>Custom</b> checks everyone at your number, e.g. Receiving Yards 40 → "40+ in 8/10".
       <b>Alt-line finder</b> shows the highest alt rung (${ladderHint || "per-prop ladder"}) where the player clears your min hit rate in the chosen window.
-      nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.</div>
+      nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.
+      <b>Est. odds</b> are rough: the player's L10 average is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.</div>
     </div>
     <div class="panel" id="propsOut"></div>`;
   const bind = (id, key, num = false, evt = "input") => {
@@ -562,9 +601,10 @@ async function renderProps() {
   bind("f-minGames", "minGames", true); bind("f-dvpMin", "dvpMin", true); bind("f-styleMin", "styleMin", true);
   bind("f-minSnap", "minSnap", true); bind("f-minImplied", "minImplied"); bind("f-homeAway", "homeAway", false, "change");
   bind("f-hideInj", "hideInj", false, "change");
+  bind("f-oddsMin", "oddsMin"); bind("f-oddsMax", "oddsMax");
   document.getElementById("reset").onclick = () => {
     Object.assign(f, { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10", minHit: 0, minGames: 3,
-      dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "" });
+      dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "" });
     renderProps();
   };
   drawProps(P);
@@ -578,7 +618,7 @@ function drawProps(P) {
   const shown = rows.slice(0, S.limit);
   const withRes = rows.filter((r) => r.hit != null);
   const hits = withRes.filter((r) => r.hit).length;
-  const sortSel = isMobile() ? `<select id="m-sort">${[["score", "Edge score"], ["r10", "L10 hit %"], ["r5", "L5 hit %"], ["rs", "Season hit %"], ["dvp", "Opp vs pos"], ["style", "Opp vs style"], ["avg5", "L5 avg − line"], ["streak", "Streak"]]
+  const sortSel = isMobile() ? `<select id="m-sort">${[["score", "Edge score"], ["odds", "Most favored odds"], ["r10", "L10 hit %"], ["r5", "L5 hit %"], ["rs", "Season hit %"], ["dvp", "Opp vs pos"], ["style", "Opp vs style"], ["avg5", "L5 avg − line"], ["streak", "Streak"]]
     .map(([k, l]) => `<option value="${k}" ${S.sort.key === k ? "selected" : ""}>Sort: ${l}</option>`).join("")}</select>` : "";
   box.innerHTML = `<div class="summary-bar">${sortSel}<span><b>${rows.length}</b> props match</span>
     ${withRes.length ? `<span>Backtest for this week: <b>${hits}/${withRes.length}</b> hit (${pct(hits / withRes.length, 1)}). Every number here uses only games before this week.</span>` : ""}

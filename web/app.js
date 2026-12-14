@@ -2,9 +2,14 @@
 const $app = document.getElementById("app");
 const $week = document.getElementById("weekSelect");
 // User settings (Settings screen), saved on this device.
-const CFG_DEFAULT = { wL5: 50, wL10: 30, wS: 20, edgeRef: "est", minGames: 3, hideInj: true, defaultSort: "score", edgePill: 5 };
+// v2: rough-estimate weights re-fit on actual results (10/20/70) and the odds-source switch.
+const CFG_DEFAULT = { v: 2, oddsSrc: "sim", wL5: 10, wL10: 20, wS: 70, edgeRef: "est", minGames: 3, hideInj: true, defaultSort: "score", edgePill: 5 };
 let CFG = { ...CFG_DEFAULT };
-try { CFG = { ...CFG_DEFAULT, ...JSON.parse(localStorage.getItem("eb-settings") || "{}") }; } catch (e) { /* ignore */ }
+try {
+  const saved = JSON.parse(localStorage.getItem("eb-settings") || "{}");
+  if (!saved.v) { delete saved.wL5; delete saved.wL10; delete saved.wS; } // old 50/30/20 defaults
+  CFG = { ...CFG_DEFAULT, ...saved, v: 2 };
+} catch (e) { /* ignore */ }
 const saveCfg = () => localStorage.setItem("eb-settings", JSON.stringify(CFG));
 const S = {
   sport: "nfl", weeks: null, week: null, view: "games", gameId: null,
@@ -63,29 +68,61 @@ function injBadge(inj, roster) {
   const short = { out: "OUT", doubtful: "D", questionable: "Q" }[c] || inj.status;
   return `<span class="badge ${c}" title="${esc(inj.injury || "")} · ${esc(inj.practice || "")}">${short}</span>`;
 }
-// Rough odds estimate: a weighted average (default 50% L5, 30% L10, 20% season) = even
-// odds (+100). Lines below it get favorite odds, lines above get plus odds,
-// scaled by how much his last 10 games vary.
+// Rough odds estimate (no simulation), mirrors app/sports/nfl/odds.py rough_prob():
+// a weighted average (default 10% last 5, 20% last 10, 70% season) sets his level; the
+// spread of outcomes around it comes from every player at a similar level in earlier
+// weeks (P.rough_shape, actual/expected quantiles), then it's blended with his own
+// last-10 hit rate (20 pseudo-games of the shape estimate).
 const stdev = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / Math.max(a.length - 1, 1)); };
 function normCdf(z) { const t = 1 / (1 + 0.3275911 * Math.abs(z / Math.SQRT2));
   const e = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z * z) / 2);
   return z >= 0 ? (1 + e) / 2 : (1 - e) / 2; }
-function estProb(key, vals, t) {
-  const v = vals.slice(-10);
-  if (!v.length) return null;
+function qTail(q, x) { // P(R >= x) from evenly spaced quantiles
+  const n = q.length - 1;
+  if (x <= q[0]) return 1;
+  if (x > q[n]) return 0;
+  let i = 1;
+  while (i < n && q[i] < x) i++;
+  const lo = q[i - 1], hi = q[i];
+  return 1 - (i - 1 + (hi <= lo ? 0 : (x - lo) / (hi - lo))) / n;
+}
+function roughProb(P, key, vals, t) {
+  vals = vals.map((x) => x ?? 0);
+  if (!vals.length) return null;
   const wt = CFG.wL5 + CFG.wL10 + CFG.wS || 1;
-  const mu = (CFG.wL5 * mean(vals.slice(-5)) + CFG.wL10 * mean(v) + CFG.wS * mean(vals)) / wt;
+  const mu = (CFG.wL5 * mean(vals.slice(-5)) + CFG.wL10 * mean(vals.slice(-10)) + CFG.wS * mean(vals)) / wt;
+  const k = Math.ceil(t - 1e-9), sh = P && P.rough_shape && P.rough_shape[key];
   let p;
-  if (key === "anytime_td" || key === "pass_tds") { // TDs: Poisson around the average
-    const k = Math.ceil(t - 1e-9), lam = Math.max(mu, 0.02);
+  if (sh) {
+    let b = 0;
+    while (b < sh.edges.length && sh.edges[b] < mu) b++;
+    p = qTail(sh.q[b], (k - 0.5) / Math.max(mu, 0.05));
+  } else if (key === "anytime_td" || key === "pass_tds") { // early season fallback: Poisson
+    const lam = Math.max(mu, 0.02);
     let term = Math.exp(-lam), cdf = 0;
     for (let i = 0; i < k; i++) { cdf += term; term *= lam / (i + 1); }
     p = 1 - cdf;
   } else {
-    const sd = Math.max(stdev(v), 0.3 * Math.max(mu, 1), 1);
+    const v = vals.slice(-10), sd = Math.max(stdev(v), 0.3 * Math.max(mu, 1), 1);
     p = 1 - normCdf((t - mu) / sd);
   }
+  const last = vals.slice(-10);
+  p = (last.filter((x) => x >= t - 1e-9).length + 20 * p) / (last.length + 20);
   return Math.min(Math.max(p, 0.01), 0.99);
+}
+// Sim probability corrected by how earlier weeks' sim % actually hit (P.sim_cal, per prop).
+function calibP(P, key, p) {
+  if (p == null) return null;
+  const c = P && P.sim_cal, ab = c && (c[key] || c._all);
+  p = Math.min(Math.max(p, 0.005), 0.995);
+  if (!ab) return p;
+  return Math.min(Math.max(1 / (1 + Math.exp(-(ab[0] + ab[1] * Math.log(p / (1 - p))))), 0.005), 0.995);
+}
+const simP = (P, key, d, t) => (d ? calibP(P, key, simProb(d, t)) : null);
+// The "Est. odds" probability, from the source picked in Settings (sim falls back to rough).
+function estProb(P, key, vals, t, d) {
+  if (CFG.oddsSrc === "sim" && d) return Math.min(Math.max(simP(P, key, d, t), 0.01), 0.99);
+  return roughProb(P, key, vals, t);
 }
 // Simulated probability of X >= t from the compact distribution the build stores:
 // counts -> ge[k-1] = P(X >= k); yards -> 41 quantiles (every 2.5%).
@@ -101,7 +138,7 @@ function simProb(d, t) {
   return 1 - (i - 1 + (x - q[i - 1]) / Math.max(q[i] - q[i - 1], 1e-9)) / n;
 }
 const clampP = (p) => (p == null ? null : Math.min(Math.max(p, 0.005), 0.995));
-const refProb = (ep) => (CFG.edgeRef === "-110" ? 110 / 210 : ep);
+const refProb = (rp) => (CFG.edgeRef === "-110" ? 110 / 210 : rp);
 const edgeHtml = (e) => e == null ? '<span class="muted">–</span>'
   : `<span class="edge-pill ${e * 100 >= CFG.edgePill ? "good" : e * 100 <= -CFG.edgePill ? "bad" : "neutral"}">${e > 0 ? "+" : ""}${(e * 100).toFixed(0)}%</span>`;
 const toAmerican = (p) => (p >= 0.5 ? -Math.round((100 * p) / (1 - p) / 5) * 5 : Math.round((100 * (1 - p)) / p / 5) * 5);
@@ -545,7 +582,7 @@ function buildRows(P, f) {
         const ladder = [...P.prop_types[key].ladder].reverse();
         for (const rung of ladder) {
           const s2 = hitStats(vals, rung);
-          const o2 = toAmerican(estProb(key, vals, rung));
+          const o2 = toAmerican(estProb(P, key, vals, rung, p.sim && p.sim[key]));
           if (s2[winKey] != null && s2[winKey] * 100 >= Math.max(f.minHit, 1) && oddsOk(o2, f)) { t = rung; st = s2; break; }
         }
         if (t == null) continue;
@@ -555,12 +592,12 @@ function buildRows(P, f) {
         st = hitStats(vals, t);
         if (f.minHit && (st[winKey] == null || st[winKey] * 100 < f.minHit)) continue;
       }
-      const ep = estProb(key, vals, t);
+      const sd = p.sim ? p.sim[key] : null;
+      const ep = estProb(P, key, vals, t, sd);
       const odds = ep == null ? null : toAmerican(ep);
       if (!oddsOk(odds, f)) continue;
-      const sd = p.sim ? p.sim[key] : null;
-      const sp = clampP(simProb(sd, t));
-      const rp = refProb(ep);
+      const sp = simP(P, key, sd, t);
+      const rp = refProb(CFG.oddsSrc === "rough" || !sd ? ep : roughProb(P, key, vals, t));
       const edge = sp == null || rp == null ? null : sp - rp;
       if (f.minSim && (sp == null || sp * 100 < f.minSim)) continue;
       if (f.minEdge !== "" && (edge == null || edge * 100 < Number(f.minEdge))) continue;
@@ -612,8 +649,8 @@ function propTable(rows, P, sortable = true) {
   const th = (k, lab, title = "") => `<th class="${sortable ? "sortable" : ""}" data-sort="${k}" title="${title}">${lab}${sortable && S.sort.key === k ? (S.sort.dir < 0 ? " ▼" : " ▲") : ""}</th>`;
   const hc = (x, r) => `<span class="hit" style="${hitStyle(r)}">${x.h}/${x.n} · ${r == null ? "–" : Math.round(r * 100) + "%"}</span>`;
   return `<div class="table-scroll"><table class="data"><tr>
-    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: weighted avg of L5/L10/season (see Settings) = +100. Lower lines are more favored.")}
-    ${th("sim", "Sim", "Share of simulated games where he clears the line, with those as fair odds, and his average in the sims")}${th("edge", "Edge", "Sim probability minus the probability of the reference odds (Settings: est. odds or -110)")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
+    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", CFG.oddsSrc === "sim" ? "Fair odds from the calibrated sim (Settings: switch to the rough stats-only estimate)" : "Rough stats-only estimate from his weighted average, how similar players' games spread around theirs, and his L10 hit rate (Settings)")}
+    ${th("sim", "Sim", "Share of simulated games where he clears the line, with those as fair odds, and his average in the sims")}${th("edge", "Edge", "Calibrated sim probability minus the reference (Settings: rough estimate or -110)")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
     ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
     ${th("dvp", "Opp vs Pos", "Defense rank vs this position for this stat. 32 = allows the most = best for overs")}
     ${th("style", "Opp vs Style", "Defense rank vs this player's play style. 32 = most favorable")}
@@ -674,8 +711,8 @@ function renderDetail(el, r, P) {
   const ladRows = ladder.map((t) => {
     const s = hitStats(r.vals, t);
     const c = (x, rr) => `<td><span class="hit" style="${hitStyle(rr)}">${x.h}/${x.n}</span></td>`;
-    const sp2 = clampP(simProb(r.sd, t));
-    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td><td class="num">${fmtOdds(toAmerican(estProb(r.key, r.vals, t)))}</td>
+    const sp2 = simP(P, r.key, r.sd, t);
+    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td><td class="num">${fmtOdds(toAmerican(estProb(P, r.key, r.vals, t, r.sd)))}</td>
       <td class="num">${sp2 == null ? "–" : `${pct(sp2)} <span class="muted">${fmtOdds(toAmerican(sp2))}</span>`}</td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
   }).join("");
   const dv = r.pr.dvp, sty = r.pr.style;
@@ -741,15 +778,15 @@ async function renderProps() {
       <label>Est. odds from (most favored)<select id="f-oddsMin">${opt("", "Any", f.oddsMin)}${["-1000", "-500", "-400", "-300", "-250", "-200", "-175", "-150", "-130", "-120", "-110", "+100"].map((o) => opt(o, o, f.oddsMin)).join("")}</select></label>
       <label>Est. odds to (longest)<select id="f-oddsMax">${opt("", "Any", f.oddsMax)}${["-150", "-120", "-110", "+100", "+110", "+120", "+150", "+175", "+200", "+250", "+300", "+400", "+500"].map((o) => opt(o, o, f.oddsMax)).join("")}</select></label>
       ${P.sim_n ? `<label>Min sim hit %<input id="f-minSim" type="number" min="0" max="100" step="5" value="${f.minSim}"></label>
-      <label>Min edge vs ${CFG.edgeRef === "-110" ? "-110" : "est. odds"}<select id="f-minEdge">${opt("", "Any", f.minEdge)}${["0", "3", "5", "8", "10", "15", "20"].map((o) => opt(o, "+" + o + "%", f.minEdge)).join("")}</select></label>` : ""}
+      <label>Min edge vs ${CFG.edgeRef === "-110" ? "-110" : "rough est."}<select id="f-minEdge">${opt("", "Any", f.minEdge)}${["0", "3", "5", "8", "10", "15", "20"].map((o) => opt(o, "+" + o + "%", f.minEdge)).join("")}</select></label>` : ""}
       <label>Home / away<select id="f-homeAway">${opt("", "Both", f.homeAway)}${opt("home", "Home", f.homeAway)}${opt("away", "Away", f.homeAway)}</select></label>
       <label class="check"><input id="f-hideInj" type="checkbox" ${f.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR</label>
     </div></details>
     <div class="note">Line modes: <b>Auto</b> sets a line at each player's last-10 average, rounded to a .5 (≈ where a book would hang it). <b>Custom</b> checks everyone at your number, e.g. Receiving Yards 40 → "40+ in 8/10".
       <b>Alt-line finder</b> shows the highest alt rung (${ladderHint || "per-prop ladder"}) where the player clears your min hit rate in the chosen window.
       nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.
-      <b>Est. odds</b> are rough: a weighted average (${CFG.wL5}% last 5, ${CFG.wL10}% last 10, ${CFG.wS}% season) is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.
-      ${P.sim_n ? `<b>Sim</b> = how often he cleared the line across ${P.sim_n.toLocaleString()} play-by-play simulations of his game (fair odds next to it). <b>Edge</b> = Sim % minus the ${CFG.edgeRef === "-110" ? "-110 break-even (52.4%)" : "est. odds' probability"}. If your book pays better than the Sim odds, the bet has value by the sim.` : ""}</div>
+      <b>Est. odds</b> come from ${CFG.oddsSrc === "sim" ? "the <b>sim</b> (calibrated; players without a sim use the rough estimate)" : `the <b>rough estimate</b>: his weighted average (${CFG.wL5}% last 5, ${CFG.wL10}% last 10, ${CFG.wS}% season), how games spread around that level for similar players in earlier weeks, blended with his L10 hit rate`}. Change it in Settings. Use the odds range to hide legs like -2000.
+      ${P.sim_n ? `<b>Sim</b> = how often he cleared the line across ${P.sim_n.toLocaleString()} play-by-play simulations of his game, corrected by how earlier weeks' sim percentages actually hit (fair odds next to it). <b>Edge</b> = Sim % minus the ${CFG.edgeRef === "-110" ? "-110 break-even (52.4%)" : "rough estimate's probability"}. If your book pays better than the Sim odds, the bet has value by the sim.` : ""}</div>
     </div>
     <div class="panel" id="propsOut"></div>`;
   const bind = (id, key, num = false, evt = "input") => {
@@ -814,35 +851,38 @@ async function renderSettings() {
     const pr = T.props;
     track = `<div class="chips" style="margin-bottom:10px">
         <span class="chip">Props tested <b>${pr.n.toLocaleString()}</b></span><span class="chip">Weeks <b>${T.weeks}</b></span>
-        <span class="chip">Accuracy (Brier, lower = better): sim <b>${pr.brier_sim}</b> vs est. odds <b>${pr.brier_est}</b></span></div>
-      <table class="data"><tr><th>Sim edge vs est. odds</th><th>Props</th><th>Avg sim %</th><th>Actually hit</th></tr>
+        <span class="chip">Accuracy (Brier, lower = better): sim <b>${pr.brier_sim}</b>${pr.brier_raw != null ? ` · uncalibrated sim ${pr.brier_raw}` : ""} · rough <b>${pr.brier_est}</b>${pr.brier_old != null ? ` · old formula ${pr.brier_old}` : ""}</span></div>
+      ${pr.cal ? `<table class="data" style="margin-bottom:10px"><tr><th>Sim said</th><th>Props</th><th>Avg sim %</th><th>Avg rough %</th><th>Actually hit</th></tr>
+      ${pr.cal.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num">${pct(b.sim, 1)}</td><td class="num">${pct(b.rough, 1)}</td><td class="num"><b>${pct(b.hit, 1)}</b></td></tr>`).join("")}</table>` : ""}
+      <table class="data"><tr><th>Sim edge vs rough est.</th><th>Props</th><th>Avg sim %</th><th>Actually hit</th></tr>
       ${pr.buckets.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num">${pct(b.sim, 1)}</td><td class="num"><b>${pct(b.hit, 1)}</b></td></tr>`).join("")}</table>
-      <table class="data" style="margin-top:10px"><tr><th>Prop</th><th>n</th><th>Brier sim</th><th>Brier est.</th></tr>
+      <table class="data" style="margin-top:10px"><tr><th>Prop</th><th>n</th><th>Brier sim</th><th>Brier rough</th></tr>
       ${pr.by_prop.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num"><b>${b.brier_sim}</b></td><td class="num">${b.brier_est}</td></tr>`).join("")}</table>
       ${T.games && T.games.mae_sm != null ? `<table class="data" style="margin-top:10px"><tr><th>Games (${T.games.n}) · avg miss vs actual</th><th>Sim</th><th>Vegas</th></tr>
         <tr><td>Final margin</td><td class="num"><b>${T.games.mae_sm}</b> pts</td><td class="num">${T.games.mae_vm ?? "–"} pts</td></tr>
         <tr><td>Game total</td><td class="num"><b>${T.games.mae_st}</b> pts</td><td class="num">${T.games.mae_vt ?? "–"} pts</td></tr></table>` : ""}
       ${T.games && T.games.n ? `<div style="margin-top:10px">Games (${T.games.n}): sim picks against the spread when it disagrees with Vegas by 2+ pts went <b>${T.games.ats}</b>; totals when 3+ pts apart <b>${T.games.ou}</b>. Straight-up winner right <b>${pct(T.games.su, 1)}</b> (Vegas favorite: ${pct(T.games.su_vegas, 1)}).</div>` : ""}
-      <div class="note">Every past-week sim only used games before that week. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
+      <div class="note">Every past week only used games before that week: the sim, its calibration and the rough estimate's player-spread tables. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
   }
   $app.innerHTML = `<div class="panel"><h3>Settings</h3>
     <div class="filters">
-      ${num("c-wL5", CFG.wL5, "Est. odds weight: last 5 (%)")}${num("c-wL10", CFG.wL10, "Weight: last 10 (%)")}${num("c-wS", CFG.wS, "Weight: season (%)")}
-      ${sel("c-edgeRef", CFG.edgeRef, [["est", "Est. odds (rough)"], ["-110", "Standard -110 line"]], "Edge measured against")}
+      ${sel("c-oddsSrc", CFG.oddsSrc, [["sim", "Sim (calibrated)"], ["rough", "Rough estimate (stats only)"]], "Est. odds come from")}
+      ${num("c-wL5", CFG.wL5, "Rough est. weight: last 5 (%)")}${num("c-wL10", CFG.wL10, "Weight: last 10 (%)")}${num("c-wS", CFG.wS, "Weight: season (%)")}
+      ${sel("c-edgeRef", CFG.edgeRef, [["est", "Rough estimate"], ["-110", "Standard -110 line"]], "Sim edge measured against")}
       ${sel("c-edgePill", CFG.edgePill, [[3, "3%"], [5, "5%"], [8, "8%"], [10, "10%"]], "Highlight edges of at least")}
       ${sel("c-defaultSort", CFG.defaultSort, [["score", "Edge score"], ["edge", "Sim edge"], ["sim", "Sim hit %"], ["odds", "Most favored odds"], ["r10", "L10 hit %"]], "Default props sort")}
       <label>Default min games<input id="c-minGames" type="number" min="0" max="17" value="${CFG.minGames}"></label>
       <label class="check"><input id="c-hideInj" type="checkbox" ${CFG.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR by default</label>
     </div>
     <div class="chips" style="margin-top:12px"><button class="primary" id="c-save">Save</button><button id="c-reset">Reset to defaults</button><span class="muted tiny" id="c-msg"></span></div>
-    <div class="note">Saved on this phone only. Weights don't need to add to 100; they're used as proportions.</div></div>
+    <div class="note">Saved on this phone only. <b>Sim</b> odds are the play-by-play simulation, corrected by how its percentages hit in earlier weeks; it has been the more accurate of the two (see track record). <b>Rough</b> uses only his stat lines: the weighted average below (10/20/70 tested best against actual results), how outcomes spread around that level for similar players, and his L10 hit rate. Weights don't need to add to 100.</div></div>
     <div class="panel"><h3>Sim track record</h3>${track}</div>`;
   const val = (id) => document.getElementById(id);
   val("c-save").onclick = () => {
     const n = (id, d) => (val(id).value === "" ? d : Math.max(0, Number(val(id).value)));
-    CFG = { ...CFG, wL5: n("c-wL5", 50), wL10: n("c-wL10", 30), wS: n("c-wS", 20), edgeRef: val("c-edgeRef").value,
+    CFG = { ...CFG, oddsSrc: val("c-oddsSrc").value, wL5: n("c-wL5", 10), wL10: n("c-wL10", 20), wS: n("c-wS", 70), edgeRef: val("c-edgeRef").value,
       edgePill: Number(val("c-edgePill").value), defaultSort: val("c-defaultSort").value, minGames: n("c-minGames", 3), hideInj: val("c-hideInj").checked };
-    if (CFG.wL5 + CFG.wL10 + CFG.wS === 0) CFG.wL5 = 50;
+    if (CFG.wL5 + CFG.wL10 + CFG.wS === 0) Object.assign(CFG, { wL5: 10, wL10: 20, wS: 70 });
     saveCfg();
     Object.assign(S.f, { minGames: CFG.minGames, hideInj: CFG.hideInj });
     S.sort = { key: CFG.defaultSort, dir: -1 };

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from app.sports.nfl import odds
 from app.sports.nfl.players import PROPS
 from app.sports.nfl.service import NFLService
 
@@ -79,8 +80,28 @@ def _sim_prob(d, t):
     return 1 - (i - 1 + (x - q[i - 1]) / max(q[i] - q[i - 1], 1e-9)) / n
 
 
+def _auto_line(key, vals):
+    return 0.5 if key == "anytime_td" else max(math.floor(np.mean(vals[-10:])) + 0.5, 0.5)
+
+
+def cal_pairs(P):
+    """(prop, raw sim p, hit) at the auto line and every ladder rung, for completed props."""
+    out = []
+    for p in P["players"]:
+        if not p.get("sim") or p["games"] < 3 or p.get("roster_status") == "RES":
+            continue
+        for key, pr in p["props"].items():
+            if pr["actual"] is None or key not in p["sim"]:
+                continue
+            vals = [x[2] or 0 for x in pr["log"]]
+            for t in {_auto_line(key, vals), *P["prop_types"][key]["ladder"]}:
+                out.append((key, _sim_prob(p["sim"][key], t), float(pr["actual"] >= t)))
+    return out
+
+
 def track_record(past):
-    """past = [(games payload, props payload)] for completed weeks."""
+    """past = [(games payload, props payload)] for completed weeks (props carry
+    the walk-forward rough_shape / sim_cal fit on weeks before them)."""
     rows = []
     for _, P in past:
         for p in P["players"]:
@@ -90,14 +111,17 @@ def track_record(past):
                 if pr["actual"] is None or key not in p["sim"]:
                     continue
                 vals = [x[2] or 0 for x in pr["log"]]
-                t = 0.5 if key == "anytime_td" else max(math.floor(np.mean(vals[-10:])) + 0.5, 0.5)
-                ep = _est_prob(key, vals, t)
-                sp = min(max(_sim_prob(p["sim"][key], t), 0.005), 0.995)
-                rows.append((key, ep, sp, float(pr["actual"] >= t)))
+                t = _auto_line(key, vals)
+                ep = odds.rough_prob(P.get("rough_shape"), key, vals, t)
+                op = _est_prob(key, vals, t)
+                raw = min(max(_sim_prob(p["sim"][key], t), 0.005), 0.995)
+                sp = odds.calibrate(P.get("sim_cal"), key, raw)
+                rows.append((key, ep, sp, float(pr["actual"] >= t), op, raw))
     out = {"weeks": len(past), "props": {"n": len(rows)}, "games": {}}
     if rows:
-        key, ep, sp, y = (np.array(c) for c in zip(*rows))
-        ep, sp, y = ep.astype(float), sp.astype(float), y.astype(float)
+        key, ep, sp, y, op, raw = (np.array(c) for c in zip(*rows))
+        ep, sp, y, op, raw = (a.astype(float) for a in (ep, sp, y, op, raw))
+        br = lambda a, m=slice(None): round(float(((a[m] - y[m]) ** 2).mean()), 4)
         e = sp - ep
         buckets = []
         for lo, hi, lab in [(-1, -0.1, "-10% or worse"), (-0.1, -0.03, "-10% to -3%"), (-0.03, 0.03, "about even"),
@@ -105,12 +129,17 @@ def track_record(past):
             m = (e >= lo) & (e < hi)
             if m.sum():
                 buckets.append({"label": lab, "n": int(m.sum()), "sim": float(sp[m].mean()), "hit": float(y[m].mean())})
+        cal = []
+        for lo in np.arange(0, 1, 0.1):
+            m = (sp >= lo) & (sp < lo + 0.1)
+            if m.sum() >= 20:
+                cal.append({"label": f"{lo * 100:.0f}-{lo * 100 + 10:.0f}%", "n": int(m.sum()),
+                            "sim": float(sp[m].mean()), "rough": float(ep[m].mean()), "hit": float(y[m].mean())})
         out["props"] = {
-            "n": len(rows), "brier_sim": round(float(((sp - y) ** 2).mean()), 4),
-            "brier_est": round(float(((ep - y) ** 2).mean()), 4), "buckets": buckets,
+            "n": len(rows), "brier_sim": br(sp), "brier_raw": br(raw), "brier_est": br(ep), "brier_old": br(op),
+            "buckets": buckets, "cal": cal,
             "by_prop": [{"label": PROPS[k]["label"], "n": int((key == k).sum()),
-                         "brier_sim": round(float(((sp[key == k] - y[key == k]) ** 2).mean()), 4),
-                         "brier_est": round(float(((ep[key == k] - y[key == k]) ** 2).mean()), 4)}
+                         "brier_sim": br(sp, key == k), "brier_est": br(ep, key == k)}
                         for k in PROPS if (key == k).sum()],
         }
     ats, ou, su, suv, n = [0, 0], [0, 0], 0, 0, 0
@@ -171,11 +200,17 @@ def main():
     weeks["built_at"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     write(data / "weeks.json", weeks)
 
+    # walk-forward odds models: each week only learns from the weeks before it
+    shape_pairs = odds.shape_pairs(svc.logs)
+    cpairs: list = []
     past = []
     for w in weeks["weeks"]:
         wk = w["week"]
         games = svc.games(wk)
         props = svc.props(wk)
+        props["rough_shape"] = odds.shape_tables(shape_pairs, wk)
+        props["sim_cal"] = odds.fit_calibration(cpairs)
+        cpairs += cal_pairs(props)
         write(data / f"w{wk}" / "games.json", games)
         write(data / f"w{wk}" / "props.json", props)
         if wk < current:

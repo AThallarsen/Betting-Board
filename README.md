@@ -70,6 +70,15 @@ red-zone, scoring scale, ...) live in `sim.DEFAULT_PARAMS`; the tuned values are
 `.github/workflows/tune.yml` re-tunes every Tuesday and only saves new settings if they
 also do better on the held-out weeks. Env: `SIM_N` (sims per game), `SIM_PARAMS` (JSON override).
 
+## Estimated odds (Settings → "Est. odds come from")
+
+Two sources, both learned walk-forward from actual results (each week only uses earlier weeks), see `app/sports/nfl/odds.py`:
+
+- **Sim (calibrated, default):** the simulator's P(hit), passed through a per-prop logistic correction fit on how earlier weeks' sim percentages actually hit.
+- **Rough (stats only):** weighted average (10% last 5, 20% last 10, 70% season, the best of the weightings tested), the spread of actual/expected outcomes for players at a similar level in earlier weeks, blended with the player's L10 hit rate.
+
+Season backtest at auto lines (Brier, lower is better): calibrated sim 0.218, raw sim 0.221, rough 0.229, old normal-curve formula 0.234.
+
 ## Notes on the data
 - nflverse has game lines (spread/total/moneyline) but **no player-prop lines**, so prop thresholds are set by you or derived from the player's average.
 - Public play-by-play has no pre-snap alignment. "Slot / middle of field" is inferred from target location and depth, not from charted alignment.

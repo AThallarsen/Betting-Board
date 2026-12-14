@@ -5,7 +5,10 @@ the lowest backtest error on the training weeks (players' stat lines + game
 scores), then report the untouched validation weeks. Nothing is fit to Vegas.
 
     python tune_sim.py 5 11 12 14        # train weeks 5-11, validate 12-14
-Writes app/sports/nfl/sim_params.json.
+    python tune_sim.py auto              # train on week 5..(last completed - 3), validate the last 3
+
+Starts from the current sim_params.json and only overwrites it when the new
+settings are at least as good on the held-out validation weeks.
 """
 from __future__ import annotations
 
@@ -44,18 +47,31 @@ SVC = None
 WEEKS = None
 
 
-def _eval(params):
-    m, _, _ = backtest_sim.evaluate(SVC, WEEKS, N, params)
+def _eval(arg):
+    params, weeks = arg if isinstance(arg, tuple) else (arg, WEEKS)
+    m, _, _ = backtest_sim.evaluate(SVC, weeks, N, params)
     return m
 
 
 def main():
     global SVC, WEEKS
-    t1, t2, v1, v2 = map(int, sys.argv[1:5])
-    passes = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     SVC = NFLService()
     SVC.load()
-    cur = dict(sim.DEFAULT_PARAMS)
+    if sys.argv[1] == "auto":
+        last = SVC.weeks()["current"] - 1
+        sched = SVC.sched
+        while last > 0 and sched[sched["week"] == last]["home_score"].isna().any():
+            last -= 1
+        t1, t2, v1, v2 = 5, last - 3, last - 2, last
+        passes = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+        if t2 - t1 < 3:
+            print("not enough completed weeks to tune yet")
+            return
+    else:
+        t1, t2, v1, v2 = map(int, sys.argv[1:5])
+        passes = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+    start = dict(sim.P)                       # current best (sim_params.json)
+    cur = dict(start)
     WEEKS = list(range(t1, t2 + 1))
     ctx = mp.get_context("fork")
     with ctx.Pool(4) as pool:
@@ -74,13 +90,19 @@ def main():
                     print(f"[{ps}] {name} -> {cur[name]}  obj {best['objective']:.4f}  ({msg}) {time.time()-t0:.0f}s", flush=True)
                 else:
                     print(f"[{ps}] {name} keep {cur[name]}  ({msg})", flush=True)
-        WEEKS = list(range(v1, v2 + 1))
-        val_new, val_old = pool.map(_eval, [cur, dict(sim.DEFAULT_PARAMS)])
+        vw = list(range(v1, v2 + 1))   # workers were forked with the training weeks: pass these explicitly
+        val_new, val_old = pool.map(_eval, [(cur, vw), (start, vw)])
     strip = lambda m: {k: (round(v, 4) if isinstance(v, float) else v) for k, v in m.items() if k != "by_prop"}
-    out = {"params": cur, "train_weeks": [t1, t2], "validate_weeks": [v1, v2],
-           "train": strip(best), "validate": strip(val_new), "validate_untuned": strip(val_old)}
-    Path("app/sports/nfl/sim_params.json").write_text(json.dumps(out, indent=1))
+    keep = val_new["objective"] <= val_old["objective"]
+    out = {"params": cur if keep else start, "train_weeks": [t1, t2], "validate_weeks": [v1, v2],
+           "train": strip(best), "validate": strip(val_new if keep else val_old),
+           "validate_previous": strip(val_old), "updated": keep}
     print(json.dumps(out, indent=1))
+    if keep:
+        Path("app/sports/nfl/sim_params.json").write_text(json.dumps(out, indent=1))
+        print("saved new parameters")
+    else:
+        print("new parameters did not beat the current ones on held-out weeks; kept current")
 
 
 if __name__ == "__main__":

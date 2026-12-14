@@ -1,0 +1,41 @@
+# Re-tunes the game simulator every Tuesday against the latest ACTUAL results
+# (walk-forward: train on earlier weeks, check on the last 3 completed weeks).
+# New settings are saved only if they beat the current ones on those held-out
+# weeks; the next scheduled site build picks them up.
+name: Tune simulator
+
+on:
+  schedule:
+    - cron: "23 10 * * 2"   # Tuesdays, after Monday Night Football
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tune
+  cancel-in-progress: false
+
+jobs:
+  tune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python tune_sim.py auto 1
+      - name: Commit new parameters (if any)
+        run: |
+          if git diff --quiet app/sports/nfl/sim_params.json; then
+            echo "No parameter change."
+          else
+            git config user.name "Edge Board"
+            git config user.email "edgeboard@users.noreply.github.com"
+            git add app/sports/nfl/sim_params.json
+            git commit -m "Re-tune simulator on latest results"
+            git push
+          fi

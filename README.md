@@ -53,8 +53,22 @@ before the simulated week are used.
   player averages, and a "watch a simulated game" play log.
 * Props: Sim % (share of sims clearing the line), fair Sim odds, and Edge (Sim % minus
   the rough est. odds, or -110 — chosen in Settings), with filters and sorts.
-* `data/track.json`: past-week backtest (prop accuracy, edge buckets, game picks).
-  Env: `SIM_N` (sims per game), `SIM_GAIN_K`, `SIM_CLOCK_K` (calibration knobs).
+* `data/track.json`: past-week backtest vs actual results (prop accuracy, edge buckets,
+  game margin/total misses next to Vegas's).
+
+No Vegas numbers go into the simulation; market lines are only displayed for comparison.
+
+### Tuning against actual results
+All knobs (shrinkage toward league average, recency, home field, defense weight,
+red-zone, scoring scale, ...) live in `sim.DEFAULT_PARAMS`; the tuned values are in
+`app/sports/nfl/sim_params.json`.
+
+    python backtest_sim.py 5 14          # walk-forward error vs actual scores and stat lines
+    python tune_sim.py 5 11 12 14        # tune on weeks 5-11, check on held-out 12-14
+    python tune_sim.py auto              # what the weekly job runs
+
+`.github/workflows/tune.yml` re-tunes every Tuesday and only saves new settings if they
+also do better on the held-out weeks. Env: `SIM_N` (sims per game), `SIM_PARAMS` (JSON override).
 
 ## Notes on the data
 - nflverse has game lines (spread/total/moneyline) but **no player-prop lines**, so prop thresholds are set by you or derived from the player's average.

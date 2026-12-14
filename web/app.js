@@ -1,16 +1,21 @@
 // Edge Board front end. Plain JS, no build step.
 const $app = document.getElementById("app");
 const $week = document.getElementById("weekSelect");
+// User settings (Settings screen), saved on this device.
+const CFG_DEFAULT = { wL5: 50, wL10: 30, wS: 20, edgeRef: "est", minGames: 3, hideInj: true, defaultSort: "score", edgePill: 5 };
+let CFG = { ...CFG_DEFAULT };
+try { CFG = { ...CFG_DEFAULT, ...JSON.parse(localStorage.getItem("eb-settings") || "{}") }; } catch (e) { /* ignore */ }
+const saveCfg = () => localStorage.setItem("eb-settings", JSON.stringify(CFG));
 const S = {
   sport: "nfl", weeks: null, week: null, view: "games", gameId: null,
   props: {}, // week -> payload
   muOffense: null, muMode: "ovd",
   expanded: new Set(), limit: 150,
-  sort: { key: "score", dir: -1 },
+  sort: { key: CFG.defaultSort, dir: -1 },
   rankSide: "off", rankCat: "All", rankSort: { key: "epa_play", dir: 1 },
   f: { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10",
-       minHit: 0, minGames: 3, dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true,
-       homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "" },
+       minHit: 0, minGames: CFG.minGames, dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: CFG.hideInj,
+       homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "", minSim: 0, minEdge: "" },
 };
 
 // ---------------------------------------------------------------- utils
@@ -58,7 +63,7 @@ function injBadge(inj, roster) {
   const short = { out: "OUT", doubtful: "D", questionable: "Q" }[c] || inj.status;
   return `<span class="badge ${c}" title="${esc(inj.injury || "")} · ${esc(inj.practice || "")}">${short}</span>`;
 }
-// Rough odds estimate: a weighted average (50% L5, 30% L10, 20% season) = even
+// Rough odds estimate: a weighted average (default 50% L5, 30% L10, 20% season) = even
 // odds (+100). Lines below it get favorite odds, lines above get plus odds,
 // scaled by how much his last 10 games vary.
 const stdev = (a) => { const m = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / Math.max(a.length - 1, 1)); };
@@ -68,7 +73,8 @@ function normCdf(z) { const t = 1 / (1 + 0.3275911 * Math.abs(z / Math.SQRT2));
 function estProb(key, vals, t) {
   const v = vals.slice(-10);
   if (!v.length) return null;
-  const mu = 0.5 * mean(vals.slice(-5)) + 0.3 * mean(v) + 0.2 * mean(vals);
+  const wt = CFG.wL5 + CFG.wL10 + CFG.wS || 1;
+  const mu = (CFG.wL5 * mean(vals.slice(-5)) + CFG.wL10 * mean(v) + CFG.wS * mean(vals)) / wt;
   let p;
   if (key === "anytime_td" || key === "pass_tds") { // TDs: Poisson around the average
     const k = Math.ceil(t - 1e-9), lam = Math.max(mu, 0.02);
@@ -81,6 +87,23 @@ function estProb(key, vals, t) {
   }
   return Math.min(Math.max(p, 0.01), 0.99);
 }
+// Simulated probability of X >= t from the compact distribution the build stores:
+// counts -> ge[k-1] = P(X >= k); yards -> 41 quantiles (every 2.5%).
+function simProb(d, t) {
+  if (!d) return null;
+  const k = Math.ceil(t - 1e-9);
+  if (d.ge) return k <= 0 ? 1 : d.ge[k - 1] ?? 0;
+  const q = d.q, x = k - 0.5, n = q.length - 1;
+  if (x < q[0]) return 1;
+  if (x >= q[n]) return 0;
+  let i = 1;
+  while (i < n && q[i] <= x) i++;
+  return 1 - (i - 1 + (x - q[i - 1]) / Math.max(q[i] - q[i - 1], 1e-9)) / n;
+}
+const clampP = (p) => (p == null ? null : Math.min(Math.max(p, 0.005), 0.995));
+const refProb = (ep) => (CFG.edgeRef === "-110" ? 110 / 210 : ep);
+const edgeHtml = (e) => e == null ? '<span class="muted">–</span>'
+  : `<span class="edge-pill ${e * 100 >= CFG.edgePill ? "good" : e * 100 <= -CFG.edgePill ? "bad" : "neutral"}">${e > 0 ? "+" : ""}${(e * 100).toFixed(0)}%</span>`;
 const toAmerican = (p) => (p >= 0.5 ? -Math.round((100 * p) / (1 - p) / 5) * 5 : Math.round((100 * (1 - p)) / p / 5) * 5);
 const fmtOdds = (o) => (o == null ? "–" : o > 0 ? "+" + o : String(o));
 const oddsProb = (o) => (o < 0 ? -o / (-o + 100) : 100 / (o + 100)); // American -> implied probability
@@ -115,13 +138,13 @@ function readHash() {
   const params = new URLSearchParams(q || "");
   const parts = path.split("/");
   if (parts[0] === "game" && parts[1]) { S.view = "game"; S.gameId = parts[1]; S.week = Number(parts[1].split("_")[1]) || S.week; }
-  else if (["games", "props", "rankings"].includes(parts[0])) S.view = parts[0];
+  else if (["games", "props", "rankings", "settings"].includes(parts[0])) S.view = parts[0];
   if (params.get("week")) S.week = Number(params.get("week"));
 }
 function go(view, extra = {}) { Object.assign(S, { view }, extra); setHash(); render(); }
 window.addEventListener("popstate", () => { readHash(); $week.value = S.week; render(); });
 
-document.querySelectorAll(".main-tabs .tab").forEach((b) => b.addEventListener("click", () => go(b.dataset.view)));
+document.querySelectorAll(".main-tabs .tab, #gear").forEach((b) => b.addEventListener("click", () => go(b.dataset.view)));
 $week.addEventListener("change", () => {
   S.week = Number($week.value);
   if (S.view === "game") S.view = "games";
@@ -143,6 +166,7 @@ async function init() {
 }
 
 async function render() {
+  document.getElementById("gear").classList.toggle("active", S.view === "settings");
   document.querySelectorAll(".main-tabs .tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.view === S.view || (S.view === "game" && b.dataset.view === "games")));
   $app.innerHTML = '<div class="loading">Crunching numbers&hellip;</div>';
@@ -151,6 +175,7 @@ async function render() {
     else if (S.view === "game") await renderGame();
     else if (S.view === "props") await renderProps();
     else if (S.view === "rankings") await renderRankings();
+    else if (S.view === "settings") await renderSettings();
   } catch (e) {
     console.error(e);
     $app.innerHTML = `<div class="panel">Something went wrong: ${esc(e.message)}</div>`;
@@ -182,12 +207,32 @@ async function renderGames() {
               <span>${Math.abs(dS) >= 1.5 ? `<span class="edge-pill good">Lean ${side} ${Math.abs(dS).toFixed(1)}</span>` : ""}
               ${Math.abs(dT) >= 2 ? `<span class="edge-pill ${dT > 0 ? "good" : "bad"}">Lean ${dT > 0 ? "Over" : "Under"} ${Math.abs(dT).toFixed(1)}</span>` : ""}</span>`;
     }
+    const sm = g.sim;
+    let simRow = "";
+    if (sm) {
+      const pills = [];
+      const thr = CFG.edgePill / 100;
+      if (m.home_win_prob != null) {
+        const dW = sm.home_win - m.home_win_prob;
+        if (Math.abs(dW) >= thr) pills.push(`<span class="edge-pill good">${dW > 0 ? g.home : g.away} ML +${Math.round(Math.abs(dW) * 100)}%</span>`);
+      }
+      if (sm.home_cover != null) {
+        const c = Math.max(sm.home_cover, sm.away_cover);
+        if (c >= 0.5 + thr) pills.push(`<span class="edge-pill good">${sm.home_cover > sm.away_cover ? g.home : g.away} ATS ${pct(c)}</span>`);
+      }
+      if (sm.over != null) {
+        const o = Math.max(sm.over, sm.under);
+        if (o >= 0.5 + thr) pills.push(`<span class="edge-pill ${sm.over > sm.under ? "good" : "bad"}">${sm.over > sm.under ? "Over" : "Under"} ${pct(o)}</span>`);
+      }
+      simRow = `<div class="gc-sim"><span>Sim: ${g.away} <b>${sm.away_pts}</b> – ${g.home} <b>${sm.home_pts}</b> · ${g.home} wins ${pct(sm.home_win)}</span><span>${pills.join(" ")}</span></div>`;
+    }
     return `<div class="game-card" data-id="${g.game_id}">
       <div class="gc-top"><span>${kickoff(g)}</span><span>${g.div_game ? "Division · " : ""}${esc(g.roof || "")}</span></div>
       <div class="gc-head"><div></div><div>Spread</div><div>ML</div><div>${played ? "Final" : "Implied"}</div></div>
       ${teamRow(g.away, g.away_record, m.away_spread, m.away_ml, m.away_implied, g.away_score)}
       ${teamRow(g.home, g.home_record, m.home_spread, m.home_ml, m.home_implied, g.home_score)}
       <div class="gc-foot"><span>Total <b class="num">${m.total ?? "–"}</b></span>${edge}</div>
+      ${simRow}
     </div>`;
   }).join("");
   $app.innerHTML = `<div class="panel-head"><h3>${esc(label)} · ${games.length} games</h3>
@@ -243,6 +288,7 @@ async function renderGame() {
       <div class="muted">${kickoff(d)}</div></div>
       <div class="chips" style="margin-top:12px">${chips}</div></div>
     <div class="grid2">${linesPanel}<div class="panel" id="keyEdges"></div></div>
+    ${d.sim ? '<div class="panel" id="simPanel"></div><div class="panel" id="simPlayers"></div>' : ""}
     <div class="panel" id="matchup"></div>
     <div class="grid2"><div class="panel" id="trend-${A}"></div><div class="panel" id="trend-${H}"></div></div>
     <div class="grid2"><div class="panel" id="bet-${A}"></div><div class="panel" id="bet-${H}"></div></div>
@@ -252,6 +298,7 @@ async function renderGame() {
   document.getElementById("back").onclick = () => go("games");
 
   renderKeyEdges(d);
+  if (d.sim) renderSim(d);
   renderMatchup(d);
   for (const t of [A, H]) {
     const tm = d.teams[t];
@@ -274,6 +321,96 @@ async function renderGame() {
       : '<div class="muted">No players listed with a game status or limited practice.</div>');
   }
   renderGameProps(d);
+}
+
+// ---------------------------------------------------------------- game simulation
+function histSvg(counts, start, marks, color) {
+  // counts[i] = sims with value start + i; marks = [{x, label}]
+  const W = 600, H = 120, n = counts.length, mx = Math.max(...counts, 1), bw = W / n;
+  const bars = counts.map((c, i) => `<rect x="${(i * bw).toFixed(1)}" y="${(H - 18 - (c / mx) * (H - 30)).toFixed(1)}" width="${Math.max(bw - 1, 1).toFixed(1)}" height="${((c / mx) * (H - 30)).toFixed(1)}" fill="${color}" rx="1"/>`).join("");
+  const ticks = [];
+  for (let i = 0; i < n; i++) if ((start + i) % 7 === 0) ticks.push(`<text x="${(i * bw + bw / 2).toFixed(1)}" y="${H - 4}" fill="#888" font-size="10" text-anchor="middle">${start + i}</text>`);
+  const ml = marks.filter((k) => k.x != null).map((k) => { const x = (k.x - start + 0.5) * bw;
+    return `<line x1="${x}" x2="${x}" y1="6" y2="${H - 18}" stroke="#fff" stroke-dasharray="3 3" opacity=".7"/><text x="${x + 3}" y="14" fill="#ddd" font-size="10">${esc(k.label)}</text>`; }).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" class="hist" preserveAspectRatio="none">${bars}${ticks.join("")}${ml}</svg>`;
+}
+
+function renderSim(d) {
+  const sm = d.sim, m = d.market, A = d.away, H = d.home;
+  const box = document.getElementById("simPanel");
+  const thr = CFG.edgePill / 100;
+  const row = (lab, simA, simH, mkA, mkH, edgeA, edgeH) => `<tr><td>${lab}</td><td class="num">${simA}</td><td class="num">${simH}</td><td class="num muted">${mkA}</td><td class="num muted">${mkH}</td>
+    <td>${edgeA == null ? "" : edgeHtml(edgeA)}</td><td>${edgeH == null ? "" : edgeHtml(edgeH)}</td></tr>`;
+  const be = 110 / 210;
+  const ats = sm.home_cover == null ? "" : row("Covers the spread", pct(sm.away_cover), pct(sm.home_cover), signed(m.away_spread), signed(m.home_spread), sm.away_cover - be, sm.home_cover - be);
+  const ou = sm.over == null ? "" : `<tr><td>Total ${m.total}</td><td class="num" colspan="2">Over ${pct(sm.over)} · Under ${pct(sm.under)}</td><td class="num muted" colspan="2">-110 / -110</td>
+    <td colspan="2">${edgeHtml(sm.over - be)} <span class="muted tiny">over</span> ${edgeHtml(sm.under - be)} <span class="muted tiny">under</span></td></tr>`;
+  const played = d.home_score != null;
+  box.innerHTML = `<div class="panel-head"><h3>Game simulation · ${sm.n.toLocaleString()} sims</h3><button class="primary" id="watch">▶ Watch a simulated game</button></div>
+    <div class="table-scroll"><table class="lines-table"><tr><th></th><th class="team-a">Sim ${A}</th><th class="team-b">Sim ${H}</th><th>Market ${A}</th><th>Market ${H}</th><th>Edge ${A}</th><th>Edge ${H}</th></tr>
+    ${row("Points", sm.away_pts, sm.home_pts, m.away_implied ?? "–", m.home_implied ?? "–")}
+    ${row("Win %", pct(sm.away_win, 1), pct(sm.home_win, 1), pct(m.away_win_prob, 1), pct(m.home_win_prob, 1),
+      m.away_win_prob == null ? null : sm.away_win - m.away_win_prob, m.home_win_prob == null ? null : sm.home_win - m.home_win_prob)}
+    ${row("Fair moneyline", fmtOdds(toAmerican(clampP(sm.away_win))), fmtOdds(toAmerican(clampP(sm.home_win))), ml(m.away_ml), ml(m.home_ml))}
+    ${row("Spread (median margin)", signed(-sm.spread), signed(sm.spread), signed(m.away_spread), signed(m.home_spread))}
+    ${ats}${ou}
+    ${row("Game total (avg)", sm.total, "", m.total ?? "–", "")}
+    ${played ? row("<b>Final</b>", `<b>${d.away_score}</b>`, `<b>${d.home_score}</b>`, "", "") : ""}
+    </table></div>
+    <div class="grid2" style="margin-top:12px">
+      <div><div class="muted tiny">${H} margin of victory (negative = ${A} wins). Dashed: market line${played ? " and final" : ""}.</div>
+        ${histSvg(sm.hist_margin, -35, [{ x: m.home_spread == null ? null : -m.home_spread, label: "line" }, ...(played ? [{ x: d.home_score - d.away_score, label: "final" }] : [])], "var(--series-2)")}</div>
+      <div><div class="muted tiny">Combined points.</div>
+        ${histSvg(sm.hist_total, 10, [{ x: m.total, label: "total" }, ...(played ? [{ x: d.home_score + d.away_score, label: "final" }] : [])], "var(--series-1)")}</div>
+    </div>
+    <div class="note">Each sim plays the game snap by snap: play calls from both teams' tendencies by down, distance, field position, score and clock; targets and carries from each player's recent share (players listed Out/Doubtful or on IR removed); yards from each player's own season results against this defense; plus sacks, scrambles, turnovers, penalties, 4th-down decisions, kicks and overtime.
+      Points are scaled (×${sm.scale}) so the week's games average the market's average total; how each game differs from that is the sim's own. Edge = sim % minus the market's no-vig % (moneyline) or the -110 break-even (spread/total).
+      In backtests the game-level sim tracks Vegas closely but has <b>not</b> beaten closing spreads or totals, so treat side/total edges as a second opinion. Its player props have tested better (see Settings → Sim track record).</div>
+    <div id="simLog"></div>`;
+  document.getElementById("watch").onclick = () => watchSim(d);
+  renderSimPlayers(d);
+}
+
+function renderSimPlayers(d) {
+  const box = document.getElementById("simPlayers");
+  const ps = d.sim.players || [];
+  const f1 = (v) => (v == null ? '<span class="muted">–</span>' : v.toFixed(1));
+  const tbl = (team) => {
+    const rows = ps.filter((p) => p.team === team);
+    return `<table class="data"><tr><th>Player</th><th>Pass yds</th><th>Pass TD</th><th>Rush att</th><th>Rush yds</th><th>Rec</th><th>Rec yds</th><th>TD %</th></tr>
+      ${rows.map((p) => `<tr><td><b>${esc(p.name)}</b> <span class="muted tiny">${p.pos || ""}</span></td><td class="num">${f1(p.pass_yds)}</td><td class="num">${f1(p.pass_tds)}</td>
+        <td class="num">${f1(p.rush_att)}</td><td class="num">${f1(p.rush_yds)}</td><td class="num">${f1(p.receptions)}</td><td class="num">${f1(p.rec_yds)}</td>
+        <td class="num">${p.td_prob == null ? "–" : pct(p.td_prob)}</td></tr>`).join("")}</table>`;
+  };
+  box.innerHTML = `<h3>Simulated player averages</h3>
+    <div class="grid2"><div class="table-scroll"><h3 class="team-a">${d.away}</h3>${tbl(d.away)}</div><div class="table-scroll"><h3 class="team-b">${d.home}</h3>${tbl(d.home)}</div></div>
+    <div class="note">Averages across all simulations (props in the Props tab use the full distribution, not just the average).</div>`;
+}
+
+function watchSim(d) {
+  const box = document.getElementById("simLog");
+  const log = d.sim.log || [];
+  let i = 0, timer = null;
+  box.innerHTML = `<div class="panel-head" style="margin-top:14px"><h3>One simulated game</h3>
+      <div class="chips"><button id="simPause">Pause</button><button id="simEnd">Skip to end</button></div></div>
+    <div class="sim-score" id="simScore"></div><div class="sim-log" id="simLines"></div>
+    <div class="note">One random game out of the ${d.sim.n.toLocaleString()} (raw sim score, not scaled). Big plays, scores and turnovers are highlighted.</div>`;
+  const lines = document.getElementById("simLines"), sc = document.getElementById("simScore");
+  const hl = (t) => /TOUCHDOWN|INTERCEPTED|Field goal is GOOD|SAFETY|Turnover|fumble|FUMBLE/i.test(t) ? "big" : /for ([2-9]\d)\b/.test(t) ? "mid" : "";
+  const add = () => {
+    if (i >= log.length) { clearInterval(timer); timer = null; sc.innerHTML = `Final: ${esc(log.length ? log[log.length - 1].score : "")}`; return; }
+    const e = log[i++];
+    const qLab = e.q >= 5 ? "OT" : "Q" + e.q;
+    lines.insertAdjacentHTML("afterbegin", `<div class="sl ${hl(e.play)}"><span class="muted">${qLab} ${e.clock}</span> <b class="${e.team === d.away ? "team-a" : "team-b"}">${e.team}</b> <span class="muted">${esc(e.dd)} ${esc(e.spot)}</span> ${esc(e.play)}</div>`);
+    sc.textContent = `${qLab} ${e.clock} · ${e.score}`;
+  };
+  timer = setInterval(add, 350);
+  document.getElementById("simPause").onclick = (ev) => {
+    if (timer) { clearInterval(timer); timer = null; ev.target.textContent = "Resume"; }
+    else { timer = setInterval(add, 350); ev.target.textContent = "Pause"; }
+  };
+  document.getElementById("simEnd").onclick = () => { clearInterval(timer); timer = null; while (i < log.length) add(); add(); };
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function renderKeyEdges(d) {
@@ -421,6 +558,12 @@ function buildRows(P, f) {
       const ep = estProb(key, vals, t);
       const odds = ep == null ? null : toAmerican(ep);
       if (!oddsOk(odds, f)) continue;
+      const sd = p.sim ? p.sim[key] : null;
+      const sp = clampP(simProb(sd, t));
+      const rp = refProb(ep);
+      const edge = sp == null || rp == null ? null : sp - rp;
+      if (f.minSim && (sp == null || sp * 100 < f.minSim)) continue;
+      if (f.minEdge !== "" && (edge == null || edge * 100 < Number(f.minEdge))) continue;
       const dvpR = pr.dvp?.rank, stR = pr.style?.rank;
       if (f.dvpMin && (dvpR == null || dvpR < f.dvpMin)) continue;
       if (f.styleMin && (stR == null || stR < f.styleMin)) continue;
@@ -428,7 +571,7 @@ function buildRows(P, f) {
       const score = 100 * (0.35 * n5(st.r10) + 0.2 * n5(st.r5) + 0.2 * n5(st.rs)
         + 0.15 * (dvpR == null ? 0.5 : (dvpR - 1) / 31) + 0.1 * (stR == null ? 0.5 : (stR - 1) / (pr.style.n_teams - 1)));
       out.push({ p, key, pr, t, st, vals, score, line: displayLine(key, t, f.mode === "ladder" ? "ladder" : (f.mode === "custom" && f.prop && f.threshold !== "" ? "custom" : "auto")),
-        avg5: mean(vals.slice(-5)), avgS: mean(vals), dvpR, stR, odds, ep,
+        avg5: mean(vals.slice(-5)), avgS: mean(vals), dvpR, stR, odds, ep, sd, sp, so: sp == null ? null : toAmerican(sp), edge,
         hit: pr.actual == null ? null : pr.actual >= t });
     }
   }
@@ -438,6 +581,7 @@ function buildRows(P, f) {
 const SORTS = {
   score: (r) => r.score, name: (r) => r.p.name, odds: (r) => r.ep ?? -1, r5: (r) => r.st.r5 ?? -1, r10: (r) => r.st.r10 ?? -1,
   rs: (r) => r.st.rs ?? -1, avg5: (r) => (r.avg5 ?? 0) - r.t, dvp: (r) => r.dvpR ?? -1, style: (r) => r.stR ?? -1,
+  sim: (r) => r.sp ?? -1, edge: (r) => r.edge ?? -9, proj: (r) => (r.sd ? r.sd.m - r.t : -999),
   snap: (r) => r.p.snap_l3 ?? -1, streak: (r) => r.st.streak, line: (r) => r.t, implied: (r) => r.p.team_implied ?? -1,
 };
 
@@ -451,6 +595,8 @@ function propCards(rows, P) {
         <div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}${p.team_implied != null ? ` · TT ${p.team_implied}` : ""}</div></div>
         <div class="pc-score"><b>${r.score.toFixed(0)}</b><span class="pl-sub">score</span></div></div>
       <div class="pc-prop">${P.prop_types[r.key].label} <b>${r.line}</b> <b>${fmtOdds(r.odds)}</b> <span class="muted">avg L5 ${r.avg5 == null ? "–" : r.avg5.toFixed(1)} · szn ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></div>
+      ${r.sp != null ? `<div class="pc-sim">Sim <b>${pct(r.sp)}</b> <span class="muted">(${fmtOdds(r.so)})</span> · proj <b>${r.sd.m}</b> · Edge ${edgeHtml(r.edge)}</div>`
+        : p.sim_out ? '<div class="pc-sim muted">Sim: not expected to play</div>' : ""}
       <div class="pc-hits">${hc("L5", r.st.l5, r.st.r5)}${hc("L10", r.st.l10, r.st.r10)}${hc("Szn", r.st.szn, r.st.rs)}</div>
       <div class="pc-ranks"><span>vs ${p.pos} ${rankHtml(r.dvpR, 32, false)}</span>
         <span>vs style ${r.pr.style ? rankHtml(r.stR, r.pr.style.n_teams, false) : "–"}</span>
@@ -466,7 +612,8 @@ function propTable(rows, P, sortable = true) {
   const th = (k, lab, title = "") => `<th class="${sortable ? "sortable" : ""}" data-sort="${k}" title="${title}">${lab}${sortable && S.sort.key === k ? (S.sort.dir < 0 ? " ▼" : " ▲") : ""}</th>`;
   const hc = (x, r) => `<span class="hit" style="${hitStyle(r)}">${x.h}/${x.n} · ${r == null ? "–" : Math.round(r * 100) + "%"}</span>`;
   return `<div class="table-scroll"><table class="data"><tr>
-    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: weighted avg (50% L5, 30% L10, 20% season) = +100. Lower lines are more favored.")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
+    ${th("name", "Player")}<th>Prop</th>${th("line", "Line")}${th("odds", "Est. odds", "Rough estimate: weighted avg of L5/L10/season (see Settings) = +100. Lower lines are more favored.")}
+    ${th("sim", "Sim", "Share of simulated games where he clears the line, with those as fair odds, and his average in the sims")}${th("edge", "Edge", "Sim probability minus the probability of the reference odds (Settings: est. odds or -110)")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
     ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
     ${th("dvp", "Opp vs Pos", "Defense rank vs this position for this stat. 32 = allows the most = best for overs")}
     ${th("style", "Opp vs Style", "Defense rank vs this player's play style. 32 = most favorable")}
@@ -478,6 +625,8 @@ function propTable(rows, P, sortable = true) {
       return `<tr class="clickable" data-i="${i}">
         <td><div class="pl-name">${esc(p.name)} ${injBadge(p.injury, p.roster_status)}</div><div class="pl-sub">${p.pos} · ${p.team} ${p.home ? "vs" : "@"} ${p.opp}</div></td>
         <td>${P.prop_types[r.key].label}</td><td class="num"><b>${r.line}</b></td><td class="num">${fmtOdds(r.odds)}</td>
+        <td class="num nowrap">${r.sp == null ? (p.sim_out ? '<span class="muted tiny">out</span>' : "–") : `<b>${pct(r.sp)}</b> <span class="muted">${fmtOdds(r.so)}</span><div class="pl-sub">proj ${r.sd.m}</div>`}</td>
+        <td>${edgeHtml(r.edge)}</td>
         <td>${hc(r.st.l5, r.st.r5)}</td><td>${hc(r.st.l10, r.st.r10)}</td><td>${hc(r.st.szn, r.st.rs)}</td>
         <td class="num">${r.avg5 == null ? "–" : r.avg5.toFixed(1)} <span class="muted">/ ${r.avgS == null ? "–" : r.avgS.toFixed(1)}</span></td>
         <td class="num">${r.st.streak}</td>
@@ -487,7 +636,7 @@ function propTable(rows, P, sortable = true) {
         <td class="num">${p.team_implied ?? "–"}</td>
         <td class="num"><b>${r.score.toFixed(0)}</b></td>
         ${hasResults ? `<td class="num">${r.pr.actual == null ? "–" : `<span class="${r.hit ? "result-hit" : "result-miss"}">${r.pr.actual} ${r.hit ? "✔" : "✖"}</span>`}</td>` : ""}
-      </tr>${open ? `<tr class="prop-detail"><td colspan="${hasResults ? 15 : 14}"><div class="detail" data-i="${i}"></div></td></tr>` : ""}`;
+      </tr>${open ? `<tr class="prop-detail"><td colspan="${hasResults ? 17 : 16}"><div class="detail" data-i="${i}"></div></td></tr>` : ""}`;
     }).join("")}</table></div>`;
 }
 
@@ -510,13 +659,24 @@ function wireTable(box, rows, P, rerender) {
   box.querySelectorAll(".detail").forEach((el) => renderDetail(el, rows[Number(el.dataset.i)], P));
 }
 
+function simRange(r) {
+  if (!r.sd) return "";
+  const d = r.sd;
+  let rng = "";
+  if (d.q) rng = `middle 80% of sims: <b>${d.q[4]}–${d.q[36]}</b>, median <b>${d.q[20]}</b>`;
+  else if (d.ge.length) rng = d.ge.map((p, i) => `${i + 1}+: ${pct(p)}`).slice(0, 8).join(" · ");
+  return `<div style="margin-top:10px"><b>Simulation:</b> averages <b>${d.m}</b> · ${rng}</div>`;
+}
+
 function renderDetail(el, r, P) {
   const lab = P.prop_types[r.key].label;
   const ladder = P.prop_types[r.key].ladder;
   const ladRows = ladder.map((t) => {
     const s = hitStats(r.vals, t);
     const c = (x, rr) => `<td><span class="hit" style="${hitStyle(rr)}">${x.h}/${x.n}</span></td>`;
-    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td><td class="num">${fmtOdds(toAmerican(estProb(r.key, r.vals, t)))}</td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
+    const sp2 = clampP(simProb(r.sd, t));
+    return `<tr><td class="num"><b>${r.key === "anytime_td" ? t + "+ TD" : t + "+"}</b></td><td class="num">${fmtOdds(toAmerican(estProb(r.key, r.vals, t)))}</td>
+      <td class="num">${sp2 == null ? "–" : `${pct(sp2)} <span class="muted">${fmtOdds(toAmerican(sp2))}</span>`}</td>${c(s.l5, s.r5)}${c(s.l10, s.r10)}${c(s.szn, s.rs)}</tr>`;
   }).join("");
   const dv = r.pr.dvp, sty = r.pr.style;
   const prof = r.p.profiles || {};
@@ -533,9 +693,10 @@ function renderDetail(el, r, P) {
   el.innerHTML = `<div class="detail-grid">
     <div><h3 style="margin:4px 0 8px">${esc(r.p.name)} — ${lab} game log</h3><div class="chart"></div>
       <div class="note">Green = hit the line (${r.line}). Games with snaps but no stats count as 0. Snap% season ${pct(r.p.snap_season)}, target share L3 ${pct(r.p.tgt_share_l3, 1)} / season ${pct(r.p.tgt_share_season, 1)}.</div>
-      ${profLines ? `<div style="margin-top:10px">${profLines}</div>` : ""}</div>
+      ${profLines ? `<div style="margin-top:10px">${profLines}</div>` : ""}
+      ${simRange(r)}</div>
     <div><h3 style="margin:4px 0 8px">Alt lines</h3>
-      <table class="data"><tr><th>Threshold</th><th>Est. odds</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
+      <table class="data"><tr><th>Threshold</th><th>Est. odds</th><th>Sim</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
   </div>
   <div class="detail-grid">
     <div><h3 style="margin:8px 0">Defense vs playstyle ${sty ? rankHtml(sty.rank, sty.n_teams, false) : ""}</h3>
@@ -579,13 +740,16 @@ async function renderProps() {
       <label>Min team implied total<input id="f-minImplied" type="number" step="0.5" value="${esc(f.minImplied)}"></label>
       <label>Est. odds from (most favored)<select id="f-oddsMin">${opt("", "Any", f.oddsMin)}${["-1000", "-500", "-400", "-300", "-250", "-200", "-175", "-150", "-130", "-120", "-110", "+100"].map((o) => opt(o, o, f.oddsMin)).join("")}</select></label>
       <label>Est. odds to (longest)<select id="f-oddsMax">${opt("", "Any", f.oddsMax)}${["-150", "-120", "-110", "+100", "+110", "+120", "+150", "+175", "+200", "+250", "+300", "+400", "+500"].map((o) => opt(o, o, f.oddsMax)).join("")}</select></label>
+      ${P.sim_n ? `<label>Min sim hit %<input id="f-minSim" type="number" min="0" max="100" step="5" value="${f.minSim}"></label>
+      <label>Min edge vs ${CFG.edgeRef === "-110" ? "-110" : "est. odds"}<select id="f-minEdge">${opt("", "Any", f.minEdge)}${["0", "3", "5", "8", "10", "15", "20"].map((o) => opt(o, "+" + o + "%", f.minEdge)).join("")}</select></label>` : ""}
       <label>Home / away<select id="f-homeAway">${opt("", "Both", f.homeAway)}${opt("home", "Home", f.homeAway)}${opt("away", "Away", f.homeAway)}</select></label>
       <label class="check"><input id="f-hideInj" type="checkbox" ${f.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR</label>
     </div></details>
     <div class="note">Line modes: <b>Auto</b> sets a line at each player's last-10 average, rounded to a .5 (≈ where a book would hang it). <b>Custom</b> checks everyone at your number, e.g. Receiving Yards 40 → "40+ in 8/10".
       <b>Alt-line finder</b> shows the highest alt rung (${ladderHint || "per-prop ladder"}) where the player clears your min hit rate in the chosen window.
       nflverse has no sportsbook prop lines, so compare these thresholds to your book's numbers.
-      <b>Est. odds</b> are rough: a weighted average (50% last 5, 30% last 10, 20% season) is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.</div>
+      <b>Est. odds</b> are rough: a weighted average (${CFG.wL5}% last 5, ${CFG.wL10}% last 10, ${CFG.wS}% season) is +100, and lines below it get favorite odds based on how consistent he is. Use the odds range to hide legs like -2000.
+      ${P.sim_n ? `<b>Sim</b> = how often he cleared the line across ${P.sim_n.toLocaleString()} play-by-play simulations of his game (fair odds next to it). <b>Edge</b> = Sim % minus the ${CFG.edgeRef === "-110" ? "-110 break-even (52.4%)" : "est. odds' probability"}. If your book pays better than the Sim odds, the bet has value by the sim.` : ""}</div>
     </div>
     <div class="panel" id="propsOut"></div>`;
   const bind = (id, key, num = false, evt = "input") => {
@@ -605,9 +769,10 @@ async function renderProps() {
   const fb = document.querySelector(".filter-box");
   fb.addEventListener("toggle", () => { S.filtersOpen = fb.open; });
   bind("f-oddsMin", "oddsMin", false, "change"); bind("f-oddsMax", "oddsMax", false, "change");
+  if (P.sim_n) { bind("f-minSim", "minSim", true); bind("f-minEdge", "minEdge", false, "change"); }
   document.getElementById("reset").onclick = () => {
-    Object.assign(f, { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10", minHit: 0, minGames: 3,
-      dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: true, homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "" });
+    Object.assign(f, { game: "", team: "", pos: "", prop: "", mode: "auto", threshold: "", window: "l10", minHit: 0, minGames: CFG.minGames,
+      dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: CFG.hideInj, homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "", minSim: 0, minEdge: "" });
     renderProps();
   };
   drawProps(P);
@@ -621,10 +786,13 @@ function drawProps(P) {
   const shown = rows.slice(0, S.limit);
   const withRes = rows.filter((r) => r.hit != null);
   const hits = withRes.filter((r) => r.hit).length;
-  const sortSel = isMobile() ? `<select id="m-sort">${[["score", "Edge score"], ["odds", "Most favored odds"], ["r10", "L10 hit %"], ["r5", "L5 hit %"], ["rs", "Season hit %"], ["dvp", "Opp vs pos"], ["style", "Opp vs style"], ["avg5", "L5 avg − line"], ["streak", "Streak"]]
+  const simRes = withRes.filter((r) => r.edge != null && r.edge * 100 >= CFG.edgePill);
+  const simHits = simRes.filter((r) => r.hit).length;
+  const sortSel = isMobile() ? `<select id="m-sort">${[["score", "Edge score"], ["edge", "Sim edge"], ["sim", "Sim hit %"], ["odds", "Most favored odds"], ["r10", "L10 hit %"], ["r5", "L5 hit %"], ["rs", "Season hit %"], ["dvp", "Opp vs pos"], ["style", "Opp vs style"], ["avg5", "L5 avg − line"], ["streak", "Streak"]]
     .map(([k, l]) => `<option value="${k}" ${S.sort.key === k ? "selected" : ""}>Sort: ${l}</option>`).join("")}</select>` : "";
   box.innerHTML = `<div class="summary-bar">${sortSel}<span><b>${rows.length}</b> props match</span>
-    ${withRes.length ? `<span>Backtest for this week: <b>${hits}/${withRes.length}</b> hit (${pct(hits / withRes.length, 1)}). Every number here uses only games before this week.</span>` : ""}
+    ${withRes.length ? `<span>Backtest for this week: <b>${hits}/${withRes.length}</b> hit (${pct(hits / withRes.length, 1)}). Every number here uses only games before this week.</span>
+    ${simRes.length ? `<span>Sim edge ≥ +${CFG.edgePill}%: <b>${simHits}/${simRes.length}</b> (${pct(simHits / simRes.length, 1)}), avg sim ${pct(mean(simRes.map((r) => r.sp)), 1)}</span>` : ""}` : ""}
     <span class="muted">${isMobile() ? "Tap a card" : "Click a row"} for the game log, alt lines, and the playstyle breakdown.</span></div>
     ${propTable(shown, P)}
     ${rows.length > S.limit ? `<div style="text-align:center;margin-top:12px"><button id="more">Show more (${rows.length - S.limit} left)</button></div>` : ""}`;
@@ -633,6 +801,51 @@ function drawProps(P) {
   if (ms) ms.onchange = () => { S.sort = { key: ms.value, dir: -1 }; drawProps(P); };
   const more = document.getElementById("more");
   if (more) more.onclick = () => { S.limit += 150; drawProps(P); };
+}
+
+// ---------------------------------------------------------------- settings
+async function renderSettings() {
+  let T = null;
+  try { T = await api("data/track.json"); } catch (e) { /* older build */ }
+  const num = (id, v, lab, hint = "") => `<label>${lab}<input id="${id}" type="number" min="0" max="100" step="5" value="${v}">${hint ? `<span class="tiny muted">${hint}</span>` : ""}</label>`;
+  const sel = (id, v, opts, lab) => `<label>${lab}<select id="${id}">${opts.map(([k, l]) => `<option value="${k}" ${String(v) === String(k) ? "selected" : ""}>${l}</option>`).join("")}</select></label>`;
+  let track = '<div class="muted">No track record yet.</div>';
+  if (T && T.props && T.props.n) {
+    const pr = T.props;
+    track = `<div class="chips" style="margin-bottom:10px">
+        <span class="chip">Props tested <b>${pr.n.toLocaleString()}</b></span><span class="chip">Weeks <b>${T.weeks}</b></span>
+        <span class="chip">Accuracy (Brier, lower = better): sim <b>${pr.brier_sim}</b> vs est. odds <b>${pr.brier_est}</b></span></div>
+      <table class="data"><tr><th>Sim edge vs est. odds</th><th>Props</th><th>Avg sim %</th><th>Actually hit</th></tr>
+      ${pr.buckets.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num">${pct(b.sim, 1)}</td><td class="num"><b>${pct(b.hit, 1)}</b></td></tr>`).join("")}</table>
+      <table class="data" style="margin-top:10px"><tr><th>Prop</th><th>n</th><th>Brier sim</th><th>Brier est.</th></tr>
+      ${pr.by_prop.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num"><b>${b.brier_sim}</b></td><td class="num">${b.brier_est}</td></tr>`).join("")}</table>
+      ${T.games && T.games.n ? `<div style="margin-top:10px">Games (${T.games.n}): sim picks against the spread when it disagrees with Vegas by 2+ pts went <b>${T.games.ats}</b>; totals when 3+ pts apart <b>${T.games.ou}</b>. Straight-up winner right <b>${pct(T.games.su, 1)}</b> (Vegas favorite: ${pct(T.games.su_vegas, 1)}).</div>` : ""}
+      <div class="note">Every past-week sim only used games before that week. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
+  }
+  $app.innerHTML = `<div class="panel"><h3>Settings</h3>
+    <div class="filters">
+      ${num("c-wL5", CFG.wL5, "Est. odds weight: last 5 (%)")}${num("c-wL10", CFG.wL10, "Weight: last 10 (%)")}${num("c-wS", CFG.wS, "Weight: season (%)")}
+      ${sel("c-edgeRef", CFG.edgeRef, [["est", "Est. odds (rough)"], ["-110", "Standard -110 line"]], "Edge measured against")}
+      ${sel("c-edgePill", CFG.edgePill, [[3, "3%"], [5, "5%"], [8, "8%"], [10, "10%"]], "Highlight edges of at least")}
+      ${sel("c-defaultSort", CFG.defaultSort, [["score", "Edge score"], ["edge", "Sim edge"], ["sim", "Sim hit %"], ["odds", "Most favored odds"], ["r10", "L10 hit %"]], "Default props sort")}
+      <label>Default min games<input id="c-minGames" type="number" min="0" max="17" value="${CFG.minGames}"></label>
+      <label class="check"><input id="c-hideInj" type="checkbox" ${CFG.hideInj ? "checked" : ""}> Hide Out / Doubtful / IR by default</label>
+    </div>
+    <div class="chips" style="margin-top:12px"><button class="primary" id="c-save">Save</button><button id="c-reset">Reset to defaults</button><span class="muted tiny" id="c-msg"></span></div>
+    <div class="note">Saved on this phone only. Weights don't need to add to 100; they're used as proportions.</div></div>
+    <div class="panel"><h3>Sim track record</h3>${track}</div>`;
+  const val = (id) => document.getElementById(id);
+  val("c-save").onclick = () => {
+    const n = (id, d) => (val(id).value === "" ? d : Math.max(0, Number(val(id).value)));
+    CFG = { ...CFG, wL5: n("c-wL5", 50), wL10: n("c-wL10", 30), wS: n("c-wS", 20), edgeRef: val("c-edgeRef").value,
+      edgePill: Number(val("c-edgePill").value), defaultSort: val("c-defaultSort").value, minGames: n("c-minGames", 3), hideInj: val("c-hideInj").checked };
+    if (CFG.wL5 + CFG.wL10 + CFG.wS === 0) CFG.wL5 = 50;
+    saveCfg();
+    Object.assign(S.f, { minGames: CFG.minGames, hideInj: CFG.hideInj });
+    S.sort = { key: CFG.defaultSort, dir: -1 };
+    val("c-msg").textContent = "Saved ✔";
+  };
+  val("c-reset").onclick = () => { CFG = { ...CFG_DEFAULT }; saveCfg(); renderSettings(); };
 }
 
 // ---------------------------------------------------------------- rankings

@@ -39,6 +39,23 @@ web/                         front end (plain HTML/CSS/JS, no build step)
 ```
 To add a sport later, create `app/sports/<sport>/` with its own service and add it to `build_static.py`.
 
+## Game simulator
+
+`app/sports/nfl/sim.py` plays every game 5,000 times snap by snap (vectorized numpy):
+play calls from league models plus each team's tendencies, targets/carries from each
+player's recent shares (Out/Doubtful/IR removed), yards from each player's own season
+results blended with his position and scaled by the opposing defense, plus sacks,
+scrambles, turnovers, penalties, 4th-down decisions, kicks, clock and overtime.
+Team/player numbers are shrunk toward league average by sample size, and only games
+before the simulated week are used.
+
+* Games: sim score, win %, cover %, over % vs. the market, margin/total histograms,
+  player averages, and a "watch a simulated game" play log.
+* Props: Sim % (share of sims clearing the line), fair Sim odds, and Edge (Sim % minus
+  the rough est. odds, or -110 — chosen in Settings), with filters and sorts.
+* `data/track.json`: past-week backtest (prop accuracy, edge buckets, game picks).
+  Env: `SIM_N` (sims per game), `SIM_GAIN_K`, `SIM_CLOCK_K` (calibration knobs).
+
 ## Notes on the data
 - nflverse has game lines (spread/total/moneyline) but **no player-prop lines**, so prop thresholds are set by you or derived from the player's average.
 - Public play-by-play has no pre-snap alignment. "Slot / middle of field" is inferred from target location and depth, not from charted alignment.

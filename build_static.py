@@ -14,6 +14,9 @@ import shutil
 import time
 from pathlib import Path
 
+import numpy as np
+
+from app.sports.nfl.players import PROPS
 from app.sports.nfl.service import NFLService
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -43,6 +46,98 @@ def write(path: Path, payload):
     path.write_text(json.dumps(_clean(payload), separators=(",", ":"), allow_nan=False))
 
 
+# ---------------------------------------------------------------- track record
+# Python twins of the front end's estProb / simProb / autoLine (default settings).
+def _est_prob(key, vals, t):
+    v = np.asarray(vals, float)
+    if not len(v):
+        return None
+    mu = 0.5 * v[-5:].mean() + 0.3 * v[-10:].mean() + 0.2 * v.mean()
+    if key in ("anytime_td", "pass_tds"):
+        lam, k = max(mu, 0.02), math.ceil(t - 1e-9)
+        cdf = sum(math.exp(-lam) * lam ** i / math.factorial(i) for i in range(k))
+        p = 1 - cdf
+    else:
+        sd = max(v[-10:].std(ddof=1) if len(v[-10:]) > 1 else 0, 0.3 * max(mu, 1), 1)
+        p = 1 - 0.5 * (1 + math.erf((t - mu) / (sd * math.sqrt(2))))
+    return min(max(p, 0.01), 0.99)
+
+
+def _sim_prob(d, t):
+    k = math.ceil(t - 1e-9)
+    if "ge" in d:
+        return 1.0 if k <= 0 else (d["ge"][k - 1] if k - 1 < len(d["ge"]) else 0.0)
+    q = d["q"]
+    x, n = k - 0.5, len(q) - 1
+    if x < q[0]:
+        return 1.0
+    if x >= q[n]:
+        return 0.0
+    i = 1
+    while i < n and q[i] <= x:
+        i += 1
+    return 1 - (i - 1 + (x - q[i - 1]) / max(q[i] - q[i - 1], 1e-9)) / n
+
+
+def track_record(past):
+    """past = [(games payload, props payload)] for completed weeks."""
+    rows = []
+    for _, P in past:
+        for p in P["players"]:
+            if not p.get("sim") or p["games"] < 3 or p.get("roster_status") == "RES":
+                continue
+            for key, pr in p["props"].items():
+                if pr["actual"] is None or key not in p["sim"]:
+                    continue
+                vals = [x[2] or 0 for x in pr["log"]]
+                t = 0.5 if key == "anytime_td" else max(math.floor(np.mean(vals[-10:])) + 0.5, 0.5)
+                ep = _est_prob(key, vals, t)
+                sp = min(max(_sim_prob(p["sim"][key], t), 0.005), 0.995)
+                rows.append((key, ep, sp, float(pr["actual"] >= t)))
+    out = {"weeks": len(past), "props": {"n": len(rows)}, "games": {}}
+    if rows:
+        key, ep, sp, y = (np.array(c) for c in zip(*rows))
+        ep, sp, y = ep.astype(float), sp.astype(float), y.astype(float)
+        e = sp - ep
+        buckets = []
+        for lo, hi, lab in [(-1, -0.1, "-10% or worse"), (-0.1, -0.03, "-10% to -3%"), (-0.03, 0.03, "about even"),
+                            (0.03, 0.08, "+3% to +8%"), (0.08, 0.15, "+8% to +15%"), (0.15, 1, "+15% or better")]:
+            m = (e >= lo) & (e < hi)
+            if m.sum():
+                buckets.append({"label": lab, "n": int(m.sum()), "sim": float(sp[m].mean()), "hit": float(y[m].mean())})
+        out["props"] = {
+            "n": len(rows), "brier_sim": round(float(((sp - y) ** 2).mean()), 4),
+            "brier_est": round(float(((ep - y) ** 2).mean()), 4), "buckets": buckets,
+            "by_prop": [{"label": PROPS[k]["label"], "n": int((key == k).sum()),
+                         "brier_sim": round(float(((sp[key == k] - y[key == k]) ** 2).mean()), 4),
+                         "brier_est": round(float(((ep[key == k] - y[key == k]) ** 2).mean()), 4)}
+                        for k in PROPS if (key == k).sum()],
+        }
+    ats, ou, su, suv, n = [0, 0], [0, 0], 0, 0, 0
+    for games, _ in past:
+        for g in games:
+            sm, m = g.get("sim"), g["market"]
+            if not sm or g["home_score"] is None:
+                continue
+            n += 1
+            margin = g["home_score"] - g["away_score"]
+            tot = g["home_score"] + g["away_score"]
+            su += (sm["home_win"] > 0.5) == (margin > 0)
+            if m["home_win_prob"] is not None:
+                suv += (m["home_win_prob"] > 0.5) == (margin > 0)
+            if m["home_spread"] is not None:
+                vegas_margin = -m["home_spread"]
+                sim_margin = -sm["spread"]
+                if abs(sim_margin - vegas_margin) >= 2 and margin != vegas_margin:
+                    ats[0 if (sim_margin > vegas_margin) == (margin > vegas_margin) else 1] += 1
+            if m["total"] is not None and abs(sm["total"] - m["total"]) >= 3 and tot != m["total"]:
+                ou[0 if (sm["total"] > m["total"]) == (tot > m["total"]) else 1] += 1
+    if n:
+        out["games"] = {"n": n, "ats": f"{ats[0]}-{ats[1]}", "ou": f"{ou[0]}-{ou[1]}",
+                        "su": su / n, "su_vegas": suv / n}
+    return out
+
+
 def main():
     t0 = time.time()
     season = int(os.environ["NFL_SEASON"]) if os.environ.get("NFL_SEASON") else None
@@ -69,15 +164,21 @@ def main():
     weeks["built_at"] = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     write(data / "weeks.json", weeks)
 
+    past = []
     for w in weeks["weeks"]:
         wk = w["week"]
         games = svc.games(wk)
+        props = svc.props(wk)
         write(data / f"w{wk}" / "games.json", games)
-        write(data / f"w{wk}" / "props.json", svc.props(wk))
+        write(data / f"w{wk}" / "props.json", props)
+        if wk < current:
+            past.append((games, props))
         write(data / f"w{wk}" / "rankings.json", svc.team_rankings(wk))
         for g in games:
             write(data / "game" / f"{g['game_id']}.json", svc.game_detail(g["game_id"]))
         log.info("week %s done (%d games)", wk, len(games))
+
+    write(data / "track.json", track_record(past))
 
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file()) / 1e6
     log.info("built %s in %.0fs, %.1f MB", OUT, time.time() - t0, size)

@@ -188,3 +188,16 @@ header { padding-top: max(10px, env(safe-area-inset-top)); }
 }
 .filters label { min-width: 0; }
 .filters input, .filters select { width: 100%; min-width: 0; }
+
+/* ---- simulation */
+.gc-sim { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
+.gc-sim b { color: var(--text-primary); }
+.pc-sim { font-size: 13px; margin: 4px 0; }
+.nowrap { white-space: nowrap; }
+.hist { width: 100%; height: 120px; display: block; }
+.sim-score { font-weight: 700; font-size: 16px; margin: 6px 0; }
+.sim-log { max-height: 360px; overflow-y: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+.sim-log .sl { padding: 3px 0; border-bottom: 1px solid #2a2a2a; }
+.sim-log .sl.big { background: rgba(251, 179, 21, 0.12); font-weight: 600; }
+.sim-log .sl.mid { color: #cfe3ff; }
+.gear { font-size: 16px; padding: 4px 9px; }

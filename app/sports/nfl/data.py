@@ -40,6 +40,9 @@ PBP_COLUMNS = [
     "fourth_down_failed", "pass_oe", "cpoe", "wp", "half_seconds_remaining", "qtr",
     "fixed_drive", "fixed_drive_result", "drive_inside20", "qb_hit",
     "two_point_attempt", "special_teams_play", "penalty", "penalty_team", "penalty_yards",
+    # used by the game simulator
+    "game_seconds_remaining", "score_differential", "game_half", "field_goal_result",
+    "kick_distance", "extra_point_result",
 ]
 
 

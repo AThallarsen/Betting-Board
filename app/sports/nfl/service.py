@@ -9,7 +9,7 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from . import data, players, teams
+from . import data, players, sim, teams
 
 log = logging.getLogger("nfl.service")
 
@@ -56,6 +56,7 @@ class NFLService:
             self.loaded_at = time.time()
             self._week_ctx.cache_clear()
             self.props.cache_clear()
+            self.sim_week.cache_clear()
         log.info("loaded season %s: %d plays, %d player-games",
                  self.season, len(raw["pbp"]), len(logs))
 
@@ -83,6 +84,113 @@ class NFLService:
         style = players.StyleModel(self.raw["pbp"], week)
         return t, dvp, style
 
+    # ------------------------------------------------------------------ simulation
+    def _inactive(self, week: int) -> set:
+        """Players expected out: injury report Out/Doubtful + roster IR/inactive."""
+        out = set()
+        inj = self.raw["injuries"]
+        if not inj.empty:
+            i = inj[(inj["week"] == week) & inj["report_status"].isin(["Out", "Doubtful"])]
+            out |= set(i["gsis_id"].dropna())
+        r = self.raw["rosters"]
+        rr = r[r["week"] == min(week, int(r["week"].max()))]
+        out |= set(rr[rr["status"].isin(["RES", "INA", "CUT", "DEV", "RET", "TRD", "EXE"])]["gsis_id"].dropna())
+        return out
+
+    def _starting_qb(self, g, side: str, week: int):
+        qb = g.get(f"{side}_qb_id")
+        if isinstance(qb, str) and qb:
+            return qb
+        team = g[f"{side}_team"]          # fall back to his last starter
+        h = self.logs[(self.logs["team"] == team) & (self.logs["week"] < week) & (self.logs["position"] == "QB")]
+        if h.empty:
+            return None
+        h = h[h["week"] == h["week"].max()]
+        return h.sort_values("attempts", ascending=False)["player_id"].iloc[0]
+
+    @lru_cache(maxsize=2)
+    def sim_week(self, week: int) -> dict:
+        """Simulate every game of a week. Returns per-game summaries and per-player
+        stat distributions (props). Cached; deterministic per game. Past weeks
+        (kept as a track record) use fewer sims to keep the build quick."""
+        n = sim.N_SIMS if week >= self.weeks()["current"] else min(sim.N_SIMS, 1000)
+        ctx = sim.SimContext(self.raw["pbp"], self.logs, week)
+        if not ctx.ok:
+            return {"games": {}, "players": {}, "n": 0}
+        out_set = self._inactive(week)
+        t0 = time.time()
+        raw = {}
+        for _, g in self._week_games(week).iterrows():
+            hq, aq = self._starting_qb(g, "home", week), self._starting_qb(g, "away", week)
+            wind = g.get("wind") if g.get("roof") not in ("dome", "closed") else None
+            H = ctx.team_side(g["home_team"], g["away_team"], hq, out_set, True, wind)
+            A = ctx.team_side(g["away_team"], g["home_team"], aq, out_set, False, wind)
+            raw[g["game_id"]] = (g, sim.simulate_game(ctx, H, A, g["game_id"], n))
+
+        # Scoring-level normalization: the snap-level sim lands slightly under
+        # real scoring (yards/plays match, but drive finishing runs a bit cold).
+        # Scale points so this week's slate averages the market's average total
+        # (weather/late-season scoring is priced in there); game-to-game
+        # differences stay the sim's own. Falls back to the season's real average.
+        sim_avg = np.mean([r["score"].sum(1).mean() for _, r in raw.values()]) if raw else 0
+        tl = pd.to_numeric(pd.Series([g.get("total_line") for g, _ in raw.values()]), errors="coerce")
+        if tl.notna().sum() >= max(3, len(raw) // 2):
+            sim_avg = np.mean([r["score"].sum(1).mean() for (g, r), ok in zip(raw.values(), tl.notna()) if ok])
+            target = float(tl.mean())
+        else:
+            done = self.sched[(self.sched["week"] < week) & self.sched["home_score"].notna()]
+            target = float((done["home_score"] + done["away_score"]).mean()) if len(done) else 45.0
+        k = float(np.clip(target / sim_avg, 0.9, 1.3)) if sim_avg else 1.0
+
+        games, plist = {}, {}
+        for gid, (g, res) in raw.items():
+            sc = np.round(res["score"] * k)
+            hs, as_ = sc[:, 0], sc[:, 1]
+            m, tot = hs - as_, hs + as_
+            mk = teams.market(g)
+            sl_, tl = g.get("spread_line"), g.get("total_line")
+            ok_s = sl_ is not None and not pd.isna(sl_)
+            ok_t = tl is not None and not pd.isna(tl)
+            hwin = float((m > 0).mean() + 0.5 * (m == 0).mean())
+            summ = {
+                "n": n,
+                "home_pts": round(float(hs.mean()), 1), "away_pts": round(float(as_.mean()), 1),
+                "home_win": round(hwin, 3), "away_win": round(1 - hwin, 3),
+                "spread": round(float(-np.median(m)), 1),  # home line, e.g. -3.5
+                "margin": round(float(m.mean()), 1),
+                "total": round(float(tot.mean()), 1),
+                "home_cover": round(float((m > sl_).mean()), 3) if ok_s else None,
+                "away_cover": round(float((m < sl_).mean()), 3) if ok_s else None,
+                "push": round(float((m == sl_).mean()), 3) if ok_s else None,
+                "over": round(float((tot > tl).mean()), 3) if ok_t else None,
+                "under": round(float((tot < tl).mean()), 3) if ok_t else None,
+                "market_home_win": mk["home_win_prob"],
+                "hist_margin": np.bincount((np.clip(m, -35, 35) + 35).astype(int), minlength=71).tolist(),
+                "hist_total": np.bincount((np.clip(tot, 10, 80) - 10).astype(int), minlength=71).tolist(),
+                "scale": round(k, 3),
+                "log": res["log"],
+            }
+            samples = sim.player_samples(res)
+            team_of = {}
+            for sd in res["sides"]:
+                for pid in list(sd["rec_ids"]) + list(sd["rush_ids"]):
+                    team_of[pid] = sd["team"]
+            proj = []
+            for pid, d in samples.items():
+                plist[pid] = {key: sim.encode_dist(key, arr) for key, arr in d.items()}
+                row = {"id": pid, "name": ctx.names.get(pid, pid), "pos": ctx.pos.get(pid), "team": team_of.get(pid)}
+                for key, arr in d.items():
+                    row[key] = round(float(arr.mean()), 1)
+                if "anytime_td" in d:
+                    row["td_prob"] = round(float((d["anytime_td"] >= 1).mean()), 3)
+                proj.append(row)
+            summ["players"] = sorted(proj, key=lambda r: -(r.get("rec_yds", 0) + r.get("rush_yds", 0)
+                                                            + r.get("pass_yds", 0) * 0.4))
+            games[gid] = summ
+        log.info("simulated week %s: %d games x %d in %.1fs (score scale %.3f)",
+                 week, len(games), n, time.time() - t0, k)
+        return {"games": games, "players": plist, "n": n}
+
     # ------------------------------------------------------------------ games
     def _week_games(self, week: int) -> pd.DataFrame:
         g = self.sched[self.sched["week"] == week].copy()
@@ -90,10 +198,12 @@ class NFLService:
 
     def games(self, week: int) -> list[dict]:
         t, _, _ = self._week_ctx(week)
+        sims = self.sim_week(week)["games"]
         out = []
         for _, g in self._week_games(week).iterrows():
             h, a = g["home_team"], g["away_team"]
             proj = teams.projection(t, h, a)
+            sg = sims.get(g["game_id"])
             out.append({
                 "game_id": g["game_id"], "week": int(week), "gameday": g["gameday"],
                 "weekday": g["weekday"], "gametime": g["gametime"],
@@ -105,6 +215,9 @@ class NFLService:
                 "proj": proj,
                 "div_game": bool(g.get("div_game", 0) == 1),
                 "roof": _f(g.get("roof")), "stadium": _f(g.get("stadium")),
+                "sim": {k: sg[k] for k in ("home_pts", "away_pts", "home_win", "away_win", "spread",
+                                           "total", "home_cover", "away_cover", "over", "under")}
+                if sg else None,
             })
         return out
 
@@ -147,6 +260,7 @@ class NFLService:
                 "weekly": self._weekly_trend(tm, week),
             }
         res["edges"] = self._edges(t, h, a) if has_t else []
+        res["sim"] = self.sim_week(week)["games"].get(game_id)
         return res
 
     def _h2h(self, h, a, week):
@@ -218,6 +332,8 @@ class NFLService:
         inj = inj[inj["week"] == week].drop_duplicates("gsis_id", keep="last").set_index("gsis_id") \
             if not inj.empty else pd.DataFrame()
 
+        sim_players = self.sim_week(week)["players"]
+        sim_on = bool(sim_players)
         rows = []
         for pid, pl in hist.groupby("player_id", sort=False):
             last = pl.iloc[-1]
@@ -307,9 +423,14 @@ class NFLService:
                 "team_implied": implied, "spread": spread,
                 "profiles": prof,
                 "props": props_out,
+                # simulated stat distributions; None = sim expects him not to play
+                "sim": ({k: v for k, v in sim_players[pid].items() if k in props_out}
+                        if pid in sim_players else None) if sim_on else None,
+                "sim_out": sim_on and pid not in sim_players,
             })
         return {
             "week": week,
+            "sim_n": self.sim_week(week)["n"],
             "prop_types": {k: {"label": v["label"], "ladder": v["ladder"], "pos": v["pos"]}
                            for k, v in players.PROPS.items()},
             "games": [{"game_id": g["game_id"], "label": f"{g['away_team']} @ {g['home_team']}"}

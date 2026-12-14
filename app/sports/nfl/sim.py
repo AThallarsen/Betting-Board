@@ -23,6 +23,7 @@ the simulated week are used.
 """
 from __future__ import annotations
 
+import json
 import os
 import zlib
 
@@ -30,7 +31,6 @@ import numpy as np
 import pandas as pd
 
 N_SIMS = int(os.environ.get("SIM_N", "5000"))
-HFA = 0.025                                 # home-field yards/efficiency bump
 POS_GROUP = {"QB": "QB", "RB": "RB", "FB": "RB", "WR": "WR", "TE": "TE"}
 
 
@@ -80,10 +80,61 @@ def fourth_feats(togo, yl, sd, game_sec):
                             (sd < 0) * late_game, (sd < 0) * late_game * sdc]).astype(float)
 
 
-# Global calibration knobs, tuned so league-wide simulated plays, yards and
-# points match real games (pools are thinned slightly by shrinkage/caps).
-GAIN_K = float(os.environ.get("SIM_GAIN_K", 1.04))
-CLOCK_K = float(os.environ.get("SIM_CLOCK_K", 0.95))
+# ---------------------------------------------------------------------------- parameters
+# Every knob the simulator uses. Shrinkage constants are "pseudo-plays of league
+# average" added to each team's / player's own data: smaller = trust the team or
+# player more. Values are tuned walk-forward against ACTUAL game results
+# (backtest_sim.py / tune_sim.py) and stored in sim_params.json.
+DEFAULT_PARAMS = {
+    "hfa": 0.025,          # home-field efficiency bump
+    "gain_k": 1.04,        # global yards-after-draw scale
+    "clock_k": 0.95,       # global seconds-per-play scale
+    "pts_k": 1.0,          # final points scale (learned vs actual scores; 1 = none)
+    "s_team_off": 1.0,     # x shrinkage of offensive tendencies (pass rate, 4th downs, pace)
+    "s_def": 1.0,          # x shrinkage of defensive numbers
+    "def_w": 1.0,          # weight on defensive effects
+    "def_pass_w": 0.5,     # weight of defense on the opponent's pass rate
+    "s_pool_rec": 15.0,    # receiver yardage: pseudo-catches of position average
+    "s_pool_rush": 25.0,   # rusher yardage: pseudo-carries of position average
+    "s_catch": 20.0,       # catch rate: pseudo-targets of position average
+    "s_qb": 1.0,           # x shrinkage of QB sack/scramble/INT/accuracy
+    "hl_stats": 0.0,       # recency half-life (weeks) for team & player stats (0 = all equal)
+    "hl_usage": 4.0,       # recency half-life (team games) for target / carry shares
+    "usage_prior": 0.5,    # shrink of usage shares for players with few games
+    "funnel": 0.0,
+    "tail_k": 0.0,
+    "rz_w": 0.0,           # weight of team red-zone TD efficiency (offense and defense) inside the 20         # stretch of gains beyond 15 yards (big-play rate)         # how much defenses' target mix by position shifts targets
+    "backup_cpoe": 0.13, "backup_sack": 0.15, "backup_int": 0.2,
+}
+P = dict(DEFAULT_PARAMS)
+
+
+def set_params(d: dict | None = None):
+    P.clear()
+    P.update(DEFAULT_PARAMS)
+    if d:
+        P.update(d)
+
+
+def _load_params():
+    path = os.path.join(os.path.dirname(__file__), "sim_params.json")
+    d = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            d.update(json.load(f).get("params", {}))
+    if os.environ.get("SIM_PARAMS"):
+        d.update(json.loads(os.environ["SIM_PARAMS"]))
+    set_params(d)
+
+
+_load_params()
+
+
+def wmean(x, w):
+    x, w = np.asarray(x, float), np.asarray(w, float)
+    s = w.sum()
+    return float((x * w).sum() / s) if s > 0 else 0.0
+
 
 TOGO_BINS = np.array([1.5, 2.5, 4.5, 7.5, 10.5, 15.5])   # -> bins 0..6
 
@@ -147,6 +198,7 @@ class SimContext:
         fg = P[P["play_type"] == "field_goal"].dropna(subset=["kick_distance"])
         Xf = np.column_stack([np.ones(len(fg)), fg["kick_distance"].values])
         L["fg_w"] = fit_logistic(Xf, (fg["field_goal_result"] == "made").values.astype(float), l2=0.1)
+        self._fg = fg
         xp = P[P["play_type"] == "extra_point"]
         L["xp"] = float((xp["extra_point_result"] == "good").mean()) if len(xp) else 0.94
         pu = P[P["play_type"] == "punt"]["kick_distance"].dropna()
@@ -180,6 +232,7 @@ class SimContext:
         L["cpoe_scale"] = 0.2275  # dp/dlogit at ~65% completion
 
         np_ = P[(P["play_type"] == "no_play") & (P["penalty"] == 1)]
+        self._np = np_
         snaps = len(scr) + len(np_)
         off = np_[np_["penalty_team"] == np_["posteam"]]
         de = np_[np_["penalty_team"] == np_["defteam"]]
@@ -188,7 +241,7 @@ class SimContext:
         L["pen_def_yds"] = de["penalty_yards"].clip(5, 40).values if len(de) else np.array([5.0])
 
         # clock: seconds between consecutive snaps on the same drive
-        c = scr[["game_id", "posteam", "fixed_drive", "game_seconds_remaining", "half_seconds_remaining",
+        c = scr[["game_id", "week", "posteam", "fixed_drive", "game_seconds_remaining", "half_seconds_remaining",
                  "sd", "att", "complete_pass", "interception"]].copy()
         g = c.groupby(["game_id", "posteam", "fixed_drive"])["game_seconds_remaining"]
         c["dt"] = (c["game_seconds_remaining"] - g.shift(-1)).clip(0, 60)
@@ -236,6 +289,14 @@ class SimContext:
         L["comp_dd"] = c_shift
         self.L = L
 
+    # ------------------------------------------------------------------ helpers
+    def _rw(self, df):
+        """Recency weight of each play: half-life in weeks (P['hl_stats']; 0 = all games equal)."""
+        hl = P["hl_stats"]
+        if not hl or not len(df):
+            return np.ones(len(df))
+        return 0.5 ** ((self.week - 1 - df["week"].values) / hl)
+
     # ------------------------------------------------------------------ teams
     def _teams(self, scr):
         L = self.L
@@ -244,45 +305,68 @@ class SimContext:
         f4 = self._f4
         drop = scr[scr["drop"]]
         att = scr[scr["att"]]
-        comp = att[att["complete_pass"] == 1]
-        des = scr[scr["designed"]]
         lg_pace = L["t_other"]
+        so, sdf = P["s_team_off"], P["s_def"]
+        fg = self._fg
+        np_ = self._np
         teams = sorted(set(scr["posteam"].dropna()) | set(scr["defteam"].dropna()))
+        rz = scr[scr["yardline_100"] <= 20]
+        rz = rz[rz["td_team"].isna() | (rz["td_team"] == rz["posteam"])]
+        lg_rz = float(rz["touchdown"].fillna(0).mean()) if len(rz) else 0.0
         for tm in teams:
             o = d13[d13["posteam"] == tm]
             de = d13[d13["defteam"] == tm]
-            res_o = (o["drop"] - o["p_hat"]).mean() if len(o) else 0
-            res_d = (de["drop"] - de["p_hat"]).mean() if len(de) else 0
+            wo, wde = self._rw(o), self._rw(de)
             go = f4[f4["posteam"] == tm]
-            res_go = (go["go"] - go["p_hat"]).mean() if len(go) else 0
+            wgo = self._rw(go)
             dd = drop[drop["defteam"] == tm]
+            wdd = self._rw(dd)
             da = att[att["defteam"] == tm]
-            dc = comp[comp["defteam"] == tm]
-            dr = des[des["defteam"] == tm]
-            pace = self._clock[self._clock["posteam"] == tm]["dt"]
-            T[tm] = {
-                "pass_shift": float(res_o / 0.22 * shrink(len(o), 250)),
-                "def_pass_shift": float(res_d / 0.22 * shrink(len(de), 400)),
-                "go_shift": float(res_go / 0.2 * shrink(len(go), 40)),
-                "def_sack": float((logit(dd["is_sack"].mean()) - logit(L["sack"])) * shrink(len(dd), 300))
+            wda = self._rw(da)
+            pace = self._clock[self._clock["posteam"] == tm]
+            wp = self._rw(pace)
+            t = {
+                "pass_shift": float(wmean(o["drop"] - o["p_hat"], wo) / 0.22 * shrink(wo.sum(), 250 * so)),
+                "def_pass_shift": float(wmean(de["drop"] - de["p_hat"], wde) / 0.22 * shrink(wde.sum(), 400 * sdf)),
+                "go_shift": float(wmean(go["go"] - go["p_hat"], wgo) / 0.2 * shrink(wgo.sum(), 40 * so)),
+                "def_sack": float((logit(wmean(dd["is_sack"], wdd)) - logit(L["sack"])) * shrink(wdd.sum(), 300 * sdf))
                 if len(dd) else 0.0,
-                "def_int": float((logit(max(da["interception"].fillna(0).mean(), 1e-3)) - logit(L["int"]))
-                                 * shrink(len(da), 500)) if len(da) else 0.0,
-                "def_cpoe": float(da["cpoe"].mean() / 100 / L["cpoe_scale"] * shrink(len(da), 300))
-                if len(da) and da["cpoe"].notna().any() else 0.0,
-                "def_comp_scale": float(1 + (dc["receiving_yards"].fillna(dc["yards_gained"]).mean()
-                                             / L["comp_yds"] - 1) * shrink(len(dc), 250)) if len(dc) else 1.0,
-                "def_run_scale": float(1 + (dr["yards_gained"].mean() / L["run_yds"] - 1) * shrink(len(dr), 250))
-                if len(dr) else 1.0,
-                "pace": float(1 + (pace.mean() / lg_pace - 1) * shrink(len(pace), 300)) if len(pace) else 1.0,
+                "def_int": float((logit(max(wmean(da["interception"].fillna(0), wda), 1e-3)) - logit(L["int"]))
+                                 * shrink(wda.sum(), 500 * sdf)) if len(da) else 0.0,
+                "pace": float(1 + (wmean(pace["dt"], wp) / lg_pace - 1) * shrink(wp.sum(), 300 * so)) if len(pace) else 1.0,
             }
-            for k in ("def_comp_scale", "def_run_scale", "pace"):
-                T[tm][k] = float(np.clip(T[tm][k], 0.75, 1.3))
+            cp = da["cpoe"].notna().values
+            t["def_cpoe"] = float(wmean(da["cpoe"].values[cp], wda[cp]) / 100 / L["cpoe_scale"]
+                                  * shrink(wda[cp].sum(), 300 * sdf)) if cp.any() else 0.0
+            # kicking: made FGs vs expected for the distance (one Newton step in logit space)
+            k = fg[fg["posteam"] == tm]
+            if len(k):
+                p = expit(L["fg_w"][0] + L["fg_w"][1] * k["kick_distance"].values)
+                made = (k["field_goal_result"] == "made").values
+                t["fg_shift"] = float((made.sum() - p.sum()) / max((p * (1 - p)).sum(), 1e-6) * shrink(len(k), 15))
+            else:
+                t["fg_shift"] = 0.0
+            # penalties: offense commits / defense commits, per snap
+            n_off = (scr["posteam"] == tm).sum() + (np_["posteam"] == tm).sum()
+            n_def = (scr["defteam"] == tm).sum() + (np_["defteam"] == tm).sum()
+            po = ((np_["posteam"] == tm) & (np_["penalty_team"] == tm)).sum()
+            pd_ = ((np_["defteam"] == tm) & (np_["penalty_team"] == tm)).sum()
+            t["pen_off"] = float((po + 400 * L["pen_off"]) / (n_off + 400))
+            t["pen_def"] = float((pd_ + 400 * L["pen_def"]) / (n_def + 400))
+            t["pace"] = float(np.clip(t["pace"], 0.75, 1.3))
+            # red zone: TD rate on snaps inside the 20, vs league (offense and defense)
+            for side, col in (("rz_off", "posteam"), ("rz_def", "defteam")):
+                z = rz[rz[col] == tm]
+                wz = self._rw(z)
+                rate = (wmean(z["touchdown"].fillna(0), wz) * wz.sum() + 150 * lg_rz) / (wz.sum() + 150)
+                t[side] = float(rate / lg_rz) if lg_rz else 1.0
+            T[tm] = t
         self.T = T
 
     # ------------------------------------------------------------------ players
     def _players(self, scr):
         L = self.L
+        T = self.T
         att = scr[scr["att"]]
         tg = att.dropna(subset=["receiver_player_id"])
         comp = tg[tg["complete_pass"] == 1]
@@ -291,47 +375,96 @@ class SimContext:
         drop = scr[scr["drop"]].assign(qb_id=lambda d: d["passer_player_id"].fillna(d["rusher_player_id"]))
         drop = drop.dropna(subset=["qb_id"])
         self.tg, self.des = tg, des
+        sdf = P["s_def"]
 
-        # per-player pools
-        self.comp_pool = {pid: g["receiving_yards"].fillna(g["yards_gained"]).values
-                          for pid, g in comp.groupby("receiver_player_id")}
-        self.run_pool = {pid: g["yards_gained"].values for pid, g in des.groupby("rusher_player_id")}
-        self.scr_pool = {pid: g["yards_gained"].values
-                         for pid, g in drop[drop["scramble"]].groupby("qb_id")}
+        def opp_adjust(df, pid_col, y, k_player, m_def, key):
+            """Opponent-adjust yardage both ways. A defense's factor = yards it allowed
+            vs what those same players usually gain; a player's yards are then divided
+            by the average factor of the defenses he faced. Two passes."""
+            w = self._rw(df)
+            pos = df[pid_col].map(self.pos).fillna("WR" if key == "comp" else "RB").values
+            pid = df[pid_col].values
+            dteam = df["defteam"].values
+            ya = y.astype(float).copy()
+            fac = {}
+            for _ in range(2):
+                frame = pd.DataFrame({"pid": pid, "pos": pos, "y": ya, "w": w, "wy": ya * w})
+                pos_mu = frame.groupby("pos")["wy"].sum() / frame.groupby("pos")["w"].sum()
+                g = frame.groupby("pid")[["wy", "w"]].sum()
+                pmu = {p: (r.wy + k_player * pos_mu.get(self.pos.get(p, "WR"), ya.mean())) / (r.w + k_player)
+                       for p, r in g.iterrows()}
+                exp = np.array([pmu[p] for p in pid])
+                d = pd.DataFrame({"t": dteam, "wy": y * w, "we": exp * w, "w": w}).groupby("t").sum()
+                fac = {t: float(np.clip(1 + (r.wy / max(r.we, 1e-6) - 1) * shrink(r.w, m_def), 0.75, 1.3))
+                       for t, r in d.iterrows()}
+                faced = np.array([fac.get(t, 1.0) for t in dteam])
+                adj = pd.DataFrame({"pid": pid, "f": faced * w, "w": w}).groupby("pid").sum()
+                padj = (adj["f"] / adj["w"]).to_dict()
+                ya = np.where(y > 0, y / np.array([padj[p] for p in pid]), y)   # only stretch gains
+            return ya, w, fac
+
+        cy_raw = comp["receiving_yards"].fillna(comp["yards_gained"]).values.astype(float)
+        cy, cw_, cfac = opp_adjust(comp, "receiver_player_id", cy_raw, P["s_pool_rec"], 250 * sdf, "comp")
+        ry_raw = des["yards_gained"].values.astype(float)
+        ry, rw_, rfac = opp_adjust(des, "rusher_player_id", ry_raw, P["s_pool_rush"], 250 * sdf, "run")
+        for tm in T:
+            T[tm]["def_comp_scale"] = cfac.get(tm, 1.0)
+            T[tm]["def_run_scale"] = rfac.get(tm, 1.0)
+
+        # per-player pools: (yards, recency weights)
+        rid, did = comp["receiver_player_id"].values, des["rusher_player_id"].values
+        self.comp_pool = {p: (cy[ix], cw_[ix]) for p, ix in pd.Series(np.arange(len(rid))).groupby(rid).groups.items()}
+        self.run_pool = {p: (ry[ix], rw_[ix]) for p, ix in pd.Series(np.arange(len(did))).groupby(did).groups.items()}
+        scd = drop[drop["scramble"]]
+        self.scr_pool = {pid: g["yards_gained"].values for pid, g in scd.groupby("qb_id")}
         # position pools
         tg_pos = tg["receiver_player_id"].map(self.pos).fillna("WR")
-        comp_pos = comp["receiver_player_id"].map(self.pos).fillna("WR")
-        des_pos = des["rusher_player_id"].map(self.pos).fillna("RB")
-        cy = comp["receiving_yards"].fillna(comp["yards_gained"])
-        self.pos_comp_pool = {p: cy[comp_pos == p].values for p in ["WR", "TE", "RB", "QB"]}
-        self.pos_run_pool = {p: des["yards_gained"][des_pos == p].values for p in ["WR", "TE", "RB", "QB"]}
-        for p in list(self.pos_comp_pool):
-            if len(self.pos_comp_pool[p]) < 20:
-                self.pos_comp_pool[p] = cy.values
-            if len(self.pos_run_pool[p]) < 20:
-                self.pos_run_pool[p] = des["yards_gained"].values
+        comp_pos = comp["receiver_player_id"].map(self.pos).fillna("WR").values
+        des_pos = des["rusher_player_id"].map(self.pos).fillna("RB").values
+        self.pos_comp_pool = {p: (cy[comp_pos == p], cw_[comp_pos == p]) for p in ["WR", "TE", "RB", "QB"]}
+        self.pos_run_pool = {p: (ry[des_pos == p], rw_[des_pos == p]) for p in ["WR", "TE", "RB", "QB"]}
+        for p in ["WR", "TE", "RB", "QB"]:
+            if len(self.pos_comp_pool[p][0]) < 20:
+                self.pos_comp_pool[p] = (cy, cw_)
+            if len(self.pos_run_pool[p][0]) < 20:
+                self.pos_run_pool[p] = (ry, rw_)
         self.pos_catch = {p: float(tg["complete_pass"][tg_pos == p].mean()) if (tg_pos == p).sum() > 20
                           else float(tg["complete_pass"].mean()) for p in ["WR", "TE", "RB", "QB"]}
-        self.rec_n = tg.groupby("receiver_player_id").size()
-        self.rec_c = tg.groupby("receiver_player_id")["complete_pass"].sum()
+        tw = self._rw(tg)
+        tgw = pd.DataFrame({"pid": tg["receiver_player_id"].values, "w": tw, "c": tw * tg["complete_pass"].fillna(0).values})
+        s = tgw.groupby("pid").sum()
+        self.rec_n, self.rec_c = s["w"], s["c"]
+
+        # which positions each defense gets targeted by (funnel defenses)
+        tgp = pd.DataFrame({"t": tg["defteam"].values, "pos": tg_pos.values, "w": tw})
+        lg_share = tgp.groupby("pos")["w"].sum() / tgp["w"].sum()
+        self.lg_tshare = lg_share.to_dict()
+        self.def_tshare = {}
+        for t, g in tgp.groupby("t"):
+            tot = g["w"].sum()
+            by = g.groupby("pos")["w"].sum()
+            self.def_tshare[t] = {p: float((by.get(p, 0) + 150 * lg_share.get(p, 0)) / (tot + 150)) for p in lg_share.index}
 
         # quarterbacks
         q = {}
+        sq = P["s_qb"]
         for pid, g in drop.groupby("qb_id"):
+            w = self._rw(g)
             a = g[g["att"]]
-            n = len(g)
-            na = len(a)
+            wa = self._rw(a)
+            ns = ~g["is_sack"].values
             q[pid] = {
-                "n": n,
-                "sack": float((logit(max(g["is_sack"].mean(), 1e-3)) - logit(L["sack"])) * shrink(n, 200)),
-                "scramble": float(L["scramble"] + (g[~g["is_sack"]]["scramble"].mean() - L["scramble"])
-                                  * shrink(n, 150)),
-                "int": float((logit(max(a["interception"].fillna(0).mean(), 1e-3)) - logit(L["int"]))
-                             * shrink(na, 400)) if na else 0.0,
-                "cpoe": float(a["cpoe"].mean() / 100 / L["cpoe_scale"] * shrink(na, 200))
-                if na and a["cpoe"].notna().any() else 0.0,
+                "n": len(g),
+                "sack": float((logit(max(wmean(g["is_sack"], w), 1e-3)) - logit(L["sack"])) * shrink(w.sum(), 200 * sq)),
+                "scramble": float(L["scramble"] + (wmean(g["scramble"].values[ns], w[ns]) - L["scramble"])
+                                  * shrink(w[ns].sum(), 150 * sq)) if ns.any() else L["scramble"],
+                "int": float((logit(max(wmean(a["interception"].fillna(0), wa), 1e-3)) - logit(L["int"]))
+                             * shrink(wa.sum(), 400 * sq)) if len(a) else 0.0,
                 "games": set(g["game_id"]),
             }
+            cp = a["cpoe"].notna().values
+            q[pid]["cpoe"] = float(wmean(a["cpoe"].values[cp], wa[cp]) / 100 / L["cpoe_scale"]
+                                   * shrink(wa[cp].sum(), 200 * sq)) if cp.any() else 0.0
         self.Q = q
 
     # ------------------------------------------------------------------ team setup for a game
@@ -341,7 +474,8 @@ class SimContext:
         if not weeks:
             return {}, {}
         age = {w: len(weeks) - 1 - i for i, w in enumerate(weeks)}
-        wt = {w: 0.5 ** (a / 4) for w, a in age.items()}
+        hl = P["hl_usage"]
+        wt = {w: 0.5 ** (a / hl) for w, a in age.items()}
 
         recent = set(weeks[-4:])
 
@@ -361,7 +495,7 @@ class SimContext:
                 ws = sorted(pw)
                 w = np.array([wt[x] for x in ws])
                 # shrink toward zero when he has only a game or two of data
-                out[pid] = float((per.loc[ws, pid].values * w).sum() / (w.sum() + 0.5))
+                out[pid] = float((per.loc[ws, pid].values * w).sum() / (w.sum() + P["usage_prior"]))
             s = pd.Series(out, dtype=float)
             return s[s > 0]
 
@@ -374,9 +508,8 @@ class SimContext:
             g = self.des[(self.des["rusher_player_id"] == qb)]
             q_games = self.Q.get(qb, {}).get("games", set())
             if q_games:
-                n_team = self.des[self.des["game_id"].isin(q_games) & (self.des["posteam"].isin([team]) |
-                                  True)].groupby("game_id").size()
-                share = len(g) / max(n_team.sum(), 1)
+                n_team = self.des[self.des["game_id"].isin(q_games)].groupby("game_id").size()
+                share = len(g) / max(n_team.sum() / 2, 1)
             else:
                 share = 0.05
             run = pd.concat([run, pd.Series({qb: max(share, 0.02)})])
@@ -401,6 +534,16 @@ class SimContext:
         """Everything the simulator needs for one offense facing one defense."""
         L, T = self.L, self.T
         tgt, run = self.usage(team, inactive, qb)
+        # funnel defenses: shift targets toward the positions this defense gets attacked with
+        if tgt and P["funnel"] and opp in self.def_tshare:
+            ds = self.def_tshare[opp]
+            for p in list(tgt):
+                pp = self.pos.get(p, "WR")
+                lg = self.lg_tshare.get(pp)
+                if lg:
+                    tgt[p] *= (ds.get(pp, lg) / lg) ** P["funnel"]
+            s = sum(tgt.values())
+            tgt = {p: v / s for p, v in tgt.items()}
         rec_ids = list(tgt.keys())
         rush_ids = list(run.keys())
         if qb and qb not in rush_ids:
@@ -409,57 +552,31 @@ class SimContext:
         qb_ix = rush_ids.index(qb) if qb in rush_ids else None
 
         # receivers: catch logit, completion-yard pools (player + position mix)
-        start, length, lam, pstart, plen, catch = [], [], [], [], [], []
-        off = 0
-        pos_off = {}
-        for p in ["WR", "TE", "RB", "QB"]:
-            pos_off[p] = None
-        chunks = []
-
-        def add(arr):
-            nonlocal off
-            chunks.append(np.asarray(arr, dtype=float))
-            s = off
-            off += len(arr)
-            return s
-
-        for p in ["WR", "TE", "RB", "QB"]:
-            pos_off[p] = (add(self.pos_comp_pool[p]), len(self.pos_comp_pool[p]))
+        rb = _PoolBuilder()
+        pseg = {p: rb.add(*self.pos_comp_pool[p]) for p in ["WR", "TE", "RB", "QB"]}
+        seg, length, lam, pos_seg, catch = [], [], [], [], []
         for pid in rec_ids:
             pp = self.pos.get(pid, "WR")
-            own = self.comp_pool.get(pid, np.array([]))
-            st = add(own) if len(own) else 0
-            start.append(st)
+            own, ow = self.comp_pool.get(pid, (np.array([]), np.array([])))
+            seg.append(rb.add(own, ow) if len(own) else 0)
             length.append(len(own))
-            lam.append(1.0 if len(own) == 0 else 15 / (len(own) + 15))
-            pstart.append(pos_off[pp][0])
-            plen.append(pos_off[pp][1])
+            lam.append(1.0 if len(own) == 0 else P["s_pool_rec"] / (ow.sum() + P["s_pool_rec"]))
+            pos_seg.append(pseg[pp])
             n, c = self.rec_n.get(pid, 0), self.rec_c.get(pid, 0)
-            catch.append(logit((c + 20 * self.pos_catch[pp]) / (n + 20)))
-        rec_pool = np.concatenate(chunks) if chunks else np.zeros(1)
+            catch.append(logit((c + P["s_catch"] * self.pos_catch[pp]) / (n + P["s_catch"])))
+        rec_pool, rec_cw = rb.build()
 
-        # rushers
-        chunks2 = []
-        off2 = 0
-
-        def add2(arr):
-            nonlocal off2
-            chunks2.append(np.asarray(arr, dtype=float))
-            s = off2
-            off2 += len(arr)
-            return s
-
-        rpos = {p: (add2(self.pos_run_pool[p]), len(self.pos_run_pool[p])) for p in ["WR", "TE", "RB", "QB"]}
-        rstart, rlen, rlam, rpstart, rplen = [], [], [], [], []
+        ub = _PoolBuilder()
+        rpseg = {p: ub.add(*self.pos_run_pool[p]) for p in ["WR", "TE", "RB", "QB"]}
+        rseg, rlen, rlam, rpos_seg = [], [], [], []
         for pid in rush_ids:
             pp = self.pos.get(pid, "RB")
-            own = self.run_pool.get(pid, np.array([]))
-            rstart.append(add2(own) if len(own) else 0)
+            own, ow = self.run_pool.get(pid, (np.array([]), np.array([])))
+            rseg.append(ub.add(own, ow) if len(own) else 0)
             rlen.append(len(own))
-            rlam.append(1.0 if len(own) == 0 else 25 / (len(own) + 25))
-            rpstart.append(rpos[pp][0])
-            rplen.append(rpos[pp][1])
-        rush_pool = np.concatenate(chunks2)
+            rlam.append(1.0 if len(own) == 0 else P["s_pool_rush"] / (ow.sum() + P["s_pool_rush"]))
+            rpos_seg.append(rpseg[pp])
+        rush_pool, rush_cw = ub.build()
 
         q = self.Q.get(qb, None) if qb else None
         backup = q is None or q["n"] < 60
@@ -467,31 +584,59 @@ class SimContext:
         scr_own = self.scr_pool.get(qb, np.array([])) if qb else np.array([])
         scr_pool = np.concatenate([scr_own, L["scr_yds"]]) if len(scr_own) else L["scr_yds"]
         o, d = T.get(team, {}), T.get(opp, {})
-        h = HFA if home else -HFA
+        h = P["hfa"] if home else -P["hfa"]
         wind_pen = 0.0 if (wind is None or pd.isna(wind) or wind < 15) else min((wind - 12) / 30, 0.4)
+        dw = P["def_w"]
         return {
             "team": team,
             "rec_ids": rec_ids, "rec_w": np.array([tgt[p] for p in rec_ids]) if rec_ids else np.array([1.0]),
             "rec_catch": np.array(catch) if catch else np.array([0.5]),
-            "rec_pool": rec_pool, "rec_start": np.array(start, int), "rec_len": np.array(length, int),
-            "rec_lam": np.array(lam), "rec_pstart": np.array(pstart, int), "rec_plen": np.array(plen, int),
+            "rec_pool": rec_pool, "rec_cw": rec_cw, "rec_seg": np.array(seg, int), "rec_len": np.array(length, int),
+            "rec_lam": np.array(lam), "rec_pseg": np.array(pos_seg, int),
             "rush_ids": rush_ids, "rush_w": np.array([run[p] for p in rush_ids]),
-            "rush_pool": rush_pool, "rush_start": np.array(rstart, int), "rush_len": np.array(rlen, int),
-            "rush_lam": np.array(rlam), "rush_pstart": np.array(rpstart, int), "rush_plen": np.array(rplen, int),
+            "rush_pool": rush_pool, "rush_cw": rush_cw, "rush_seg": np.array(rseg, int), "rush_len": np.array(rlen, int),
+            "rush_lam": np.array(rlam), "rush_pseg": np.array(rpos_seg, int),
             "qb": qb, "qb_ix": qb_ix,
-            "pass_shift": o.get("pass_shift", 0) + d.get("def_pass_shift", 0) * 0.5,
+            "pass_shift": o.get("pass_shift", 0) + d.get("def_pass_shift", 0) * P["def_pass_w"],
             "go_shift": o.get("go_shift", 0),
-            "sack_logit": logit(L["sack"]) + qp["sack"] + d.get("def_sack", 0) + (0.15 if backup else 0),
+            "sack_logit": logit(L["sack"]) + qp["sack"] + dw * d.get("def_sack", 0) + (P["backup_sack"] if backup else 0),
             "scramble": qp["scramble"],
-            "int_logit": logit(L["int"]) + qp["int"] + d.get("def_int", 0) + (0.2 if backup else 0),
-            "cpoe": qp["cpoe"] + d.get("def_cpoe", 0) + h - (0.13 if backup else 0) - wind_pen,
-            "comp_scale": d.get("def_comp_scale", 1.0) * (1 + h) * GAIN_K,
-            "run_scale": d.get("def_run_scale", 1.0) * (1 + h) * GAIN_K,
+            "int_logit": logit(L["int"]) + qp["int"] + dw * d.get("def_int", 0) + (P["backup_int"] if backup else 0),
+            "cpoe": qp["cpoe"] + dw * d.get("def_cpoe", 0) + h - (P["backup_cpoe"] if backup else 0) - wind_pen,
+            "comp_scale": (1 + dw * (d.get("def_comp_scale", 1.0) - 1)) * (1 + h) * P["gain_k"],
+            "run_scale": (1 + dw * (d.get("def_run_scale", 1.0) - 1)) * (1 + h) * P["gain_k"],
             "scr_pool": scr_pool,
             "qb_gl": self._qb_goal_line(team, qb),
             "pace": o.get("pace", 1.0),
             "fg_pen": wind_pen * 2,
+            "fg_shift": o.get("fg_shift", 0.0),
+            "rz_scale": float((o.get("rz_off", 1.0) * d.get("rz_def", 1.0)) ** (0.5 * P["rz_w"])),
+            "pen_off": o.get("pen_off", L["pen_off"]),
+            "pen_def": d.get("pen_def", L["pen_def"]),
         }
+
+
+class _PoolBuilder:
+    """Concatenates yardage pools into one array with a recency-weighted CDF per
+    segment: segment s owns cumulative values in (s, s+1], so a weighted draw from
+    segment s is searchsorted(cw, s + u) with u in (0, 1]."""
+
+    def __init__(self):
+        self.vals, self.cws, self.n = [], [], 0
+
+    def add(self, v, w=None):
+        v = np.asarray(v, float)
+        w = np.ones(len(v)) if w is None else np.asarray(w, float)
+        c = np.cumsum(w)
+        self.vals.append(v)
+        self.cws.append(self.n + c / c[-1])
+        self.n += 1
+        return self.n - 1
+
+    def build(self):
+        if not self.vals:
+            return np.zeros(1), np.ones(1)
+        return np.concatenate(self.vals), np.concatenate(self.cws)
 
 
 # ============================================================================ simulation
@@ -509,12 +654,14 @@ def _situate(qm, y, down, togo, rng):
     return np.round(w * mapped + (1 - w) * y)
 
 
-def _draw(pool, start, length, pstart, plen, lam, r, rng):
-    k = len(r)
-    use_pos = (rng.random(k) < lam[r]) | (length[r] == 0)
-    st = np.where(use_pos, pstart[r], start[r])
-    ln = np.maximum(np.where(use_pos, plen[r], length[r]), 1)
-    return pool[st + (rng.random(k) * ln).astype(int)]
+def _draw(sd, kind, r, rng):
+    """Recency-weighted draw from each player's own pool, mixed with his position's."""
+    lam, length = sd[kind + "_lam"], sd[kind + "_len"]
+    use_pos = (rng.random(len(r)) < lam[r]) | (length[r] == 0)
+    seg = np.where(use_pos, sd[kind + "_pseg"][r], sd[kind + "_seg"][r])
+    cw = sd[kind + "_cw"]
+    ix = np.searchsorted(cw, seg + (1 - rng.random(len(r))), side="left")
+    return sd[kind + "_pool"][np.minimum(ix, len(cw) - 1)]
 
 
 def _yard_str(team, opp, yl):
@@ -635,7 +782,7 @@ def simulate_game(ctx: SimContext, home: dict, away: dict, game_id: str, n: int 
                     fi = f[kick_fg]
                     Sf = S[fi]
                     d_ = yl[Sf] + 18
-                    p_make = expit(L["fg_w"][0] + L["fg_w"][1] * d_ - sd["fg_pen"])
+                    p_make = expit(L["fg_w"][0] + L["fg_w"][1] * d_ - sd["fg_pen"] + sd["fg_shift"])
                     made = rng.random(len(Sf)) < p_make
                     ev["fg"][t] += made.sum(); ev["fg_miss"][t] += (~made).sum()
                     if made.any():
@@ -667,8 +814,8 @@ def simulate_game(ctx: SimContext, home: dict, away: dict, game_id: str, n: int 
                 kl = len(live)
                 # ---- penalties (pre-snap / accepted, replayed down)
                 pu = rng.random(kl)
-                pen_o = pu < L["pen_off"]
-                pen_d = (pu >= L["pen_off"]) & (pu < L["pen_off"] + L["pen_def"])
+                pen_o = pu < sd["pen_off"]
+                pen_d = (pu >= sd["pen_off"]) & (pu < sd["pen_off"] + sd["pen_def"])
                 if pen_o.any():
                     Sx = Sl[pen_o]
                     y = rng.choice(L["pen_off_yds"], len(Sx))
@@ -746,9 +893,10 @@ def simulate_game(ctx: SimContext, home: dict, away: dict, game_id: str, n: int 
                                 caught = rng.random(len(ti)) < p_c
                                 ci = ti[caught]
                                 if len(ci):
-                                    yv = _draw(sd["rec_pool"], sd["rec_start"], sd["rec_len"], sd["rec_pstart"],
-                                               sd["rec_plen"], sd["rec_lam"], r_ix[ci], rng)
+                                    yv = _draw(sd, "rec", r_ix[ci], rng)
                                     yv = _situate(L["qm_pass"], yv, down[Sa[ci]], togo[Sa[ci]], rng)
+                                    yv = np.where(yv > 15, yv + (yv - 15) * P["tail_k"], yv)
+                                    yv = np.where((yl[Sa[ci]] <= 20) & (yv > 0), yv * sd["rz_scale"], yv)
                                     yv = np.where(yv > 0, yv * sd["comp_scale"], yv)
                                     yv = np.round(np.minimum(yv, yl[Sa[ci]]))
                                     gain[ai[ci]] = yv
@@ -787,9 +935,10 @@ def simulate_game(ctx: SimContext, home: dict, away: dict, game_id: str, n: int 
                         if sd["qb_ix"] is not None and sd["qb_gl"] > 0:   # QB sneaks near the goal line
                             gl = (yl[Sr] <= 3) & (rng.random(len(ri)) < sd["qb_gl"])
                             r_ix[gl] = sd["qb_ix"]
-                        yv = _draw(sd["rush_pool"], sd["rush_start"], sd["rush_len"], sd["rush_pstart"],
-                                   sd["rush_plen"], sd["rush_lam"], r_ix, rng)
+                        yv = _draw(sd, "rush", r_ix, rng)
                         yv = _situate(L["qm_run"], yv, down[Sr], togo[Sr], rng)
+                        yv = np.where(yv > 15, yv + (yv - 15) * P["tail_k"], yv)
+                        yv = np.where((yl[Sr] <= 20) & (yv > 0), yv * sd["rz_scale"], yv)
                         yv = np.where(yv > 0, yv * sd["run_scale"], yv)
                         yv = np.round(np.minimum(yv, yl[Sr]))
                         gain[ri] = yv
@@ -859,7 +1008,7 @@ def simulate_game(ctx: SimContext, home: dict, away: dict, game_id: str, n: int 
                             ev["tod"][t] += tod.sum()
                             log0(Sn[tod], "Turnover on downs")
                             new_poss(Sn[tod], 100 - yl[Sn[tod]])
-                    base = L["t_other"] * sd["pace"] * CLOCK_K
+                    base = L["t_other"] * sd["pace"] * P["clock_k"]
                     dt[pidx] = np.where(clock_stop, L["t_inc"], np.where(hurry, L["t_hurry"], base))
                     dt[pidx] = np.where(td | turnover, 6, dt[pidx])
 

@@ -364,8 +364,8 @@ function renderSim(d) {
         ${histSvg(sm.hist_total, 10, [{ x: m.total, label: "total" }, ...(played ? [{ x: d.home_score + d.away_score, label: "final" }] : [])], "var(--series-1)")}</div>
     </div>
     <div class="note">Each sim plays the game snap by snap: play calls from both teams' tendencies by down, distance, field position, score and clock; targets and carries from each player's recent share (players listed Out/Doubtful or on IR removed); yards from each player's own season results against this defense; plus sacks, scrambles, turnovers, penalties, 4th-down decisions, kicks and overtime.
-      Points are scaled (×${sm.scale}) so the week's games average the market's average total; how each game differs from that is the sim's own. Edge = sim % minus the market's no-vig % (moneyline) or the -110 break-even (spread/total).
-      In backtests the game-level sim tracks Vegas closely but has <b>not</b> beaten closing spreads or totals, so treat side/total edges as a second opinion. Its player props have tested better (see Settings → Sim track record).</div>
+      No Vegas numbers go into the sim; the market columns are only shown for comparison. Its settings were tuned week by week against actual final scores and player stat lines. Edge = sim % minus the market's no-vig % (moneyline) or the -110 break-even (spread/total).
+      How accurate it has been against real results, compared with Vegas, is in Settings → Sim track record.</div>
     <div id="simLog"></div>`;
   document.getElementById("watch").onclick = () => watchSim(d);
   renderSimPlayers(d);
@@ -819,6 +819,9 @@ async function renderSettings() {
       ${pr.buckets.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num">${pct(b.sim, 1)}</td><td class="num"><b>${pct(b.hit, 1)}</b></td></tr>`).join("")}</table>
       <table class="data" style="margin-top:10px"><tr><th>Prop</th><th>n</th><th>Brier sim</th><th>Brier est.</th></tr>
       ${pr.by_prop.map((b) => `<tr><td>${esc(b.label)}</td><td class="num">${b.n}</td><td class="num"><b>${b.brier_sim}</b></td><td class="num">${b.brier_est}</td></tr>`).join("")}</table>
+      ${T.games && T.games.mae_sm != null ? `<table class="data" style="margin-top:10px"><tr><th>Games (${T.games.n}) · avg miss vs actual</th><th>Sim</th><th>Vegas</th></tr>
+        <tr><td>Final margin</td><td class="num"><b>${T.games.mae_sm}</b> pts</td><td class="num">${T.games.mae_vm ?? "–"} pts</td></tr>
+        <tr><td>Game total</td><td class="num"><b>${T.games.mae_st}</b> pts</td><td class="num">${T.games.mae_vt ?? "–"} pts</td></tr></table>` : ""}
       ${T.games && T.games.n ? `<div style="margin-top:10px">Games (${T.games.n}): sim picks against the spread when it disagrees with Vegas by 2+ pts went <b>${T.games.ats}</b>; totals when 3+ pts apart <b>${T.games.ou}</b>. Straight-up winner right <b>${pct(T.games.su, 1)}</b> (Vegas favorite: ${pct(T.games.su_vegas, 1)}).</div>` : ""}
       <div class="note">Every past-week sim only used games before that week. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
   }

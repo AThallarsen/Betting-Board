@@ -127,20 +127,9 @@ class NFLService:
             A = ctx.team_side(g["away_team"], g["home_team"], aq, out_set, False, wind)
             raw[g["game_id"]] = (g, sim.simulate_game(ctx, H, A, g["game_id"], n))
 
-        # Scoring-level normalization: the snap-level sim lands slightly under
-        # real scoring (yards/plays match, but drive finishing runs a bit cold).
-        # Scale points so this week's slate averages the market's average total
-        # (weather/late-season scoring is priced in there); game-to-game
-        # differences stay the sim's own. Falls back to the season's real average.
-        sim_avg = np.mean([r["score"].sum(1).mean() for _, r in raw.values()]) if raw else 0
-        tl = pd.to_numeric(pd.Series([g.get("total_line") for g, _ in raw.values()]), errors="coerce")
-        if tl.notna().sum() >= max(3, len(raw) // 2):
-            sim_avg = np.mean([r["score"].sum(1).mean() for (g, r), ok in zip(raw.values(), tl.notna()) if ok])
-            target = float(tl.mean())
-        else:
-            done = self.sched[(self.sched["week"] < week) & self.sched["home_score"].notna()]
-            target = float((done["home_score"] + done["away_score"]).mean()) if len(done) else 45.0
-        k = float(np.clip(target / sim_avg, 0.9, 1.3)) if sim_avg else 1.0
+        # Points scale learned walk-forward from ACTUAL final scores (sim_params.json);
+        # no Vegas numbers are used anywhere in the simulation.
+        k = float(sim.P["pts_k"])
 
         games, plist = {}, {}
         for gid, (g, res) in raw.items():

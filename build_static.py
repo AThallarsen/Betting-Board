@@ -114,6 +114,7 @@ def track_record(past):
                         for k in PROPS if (key == k).sum()],
         }
     ats, ou, su, suv, n = [0, 0], [0, 0], 0, 0, 0
+    err = {"sm": [], "st": [], "vm": [], "vt": []}
     for games, _ in past:
         for g in games:
             sm, m = g.get("sim"), g["market"]
@@ -123,6 +124,11 @@ def track_record(past):
             margin = g["home_score"] - g["away_score"]
             tot = g["home_score"] + g["away_score"]
             su += (sm["home_win"] > 0.5) == (margin > 0)
+            err["sm"].append(abs(sm["home_pts"] - sm["away_pts"] - margin))
+            err["st"].append(abs(sm["home_pts"] + sm["away_pts"] - tot))
+            if m["home_spread"] is not None and m["total"] is not None:
+                err["vm"].append(abs(-m["home_spread"] - margin))
+                err["vt"].append(abs(m["total"] - tot))
             if m["home_win_prob"] is not None:
                 suv += (m["home_win_prob"] > 0.5) == (margin > 0)
             if m["home_spread"] is not None:
@@ -134,7 +140,8 @@ def track_record(past):
                 ou[0 if (sm["total"] > m["total"]) == (tot > m["total"]) else 1] += 1
     if n:
         out["games"] = {"n": n, "ats": f"{ats[0]}-{ats[1]}", "ou": f"{ou[0]}-{ou[1]}",
-                        "su": su / n, "su_vegas": suv / n}
+                        "su": su / n, "su_vegas": suv / n,
+                        **{f"mae_{k}": round(float(np.mean(v)), 2) for k, v in err.items() if v}}
     return out
 
 

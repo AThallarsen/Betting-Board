@@ -144,6 +144,7 @@ const edgeHtml = (e) => e == null ? '<span class="muted">–</span>'
 const toAmerican = (p) => (p >= 0.5 ? -Math.round((100 * p) / (1 - p) / 5) * 5 : Math.round((100 * (1 - p)) / p / 5) * 5);
 const fmtOdds = (o) => (o == null ? "–" : o > 0 ? "+" + o : String(o));
 const oddsProb = (o) => (o < 0 ? -o / (-o + 100) : 100 / (o + 100)); // American -> implied probability
+function noVig(o1, o2) { if (o1 == null || o2 == null) return [null, null]; const a = oddsProb(o1), b = oddsProb(o2); return [a / (a + b), b / (a + b)]; }
 function oddsOk(odds, f) {
   if (odds == null) return true;
   const p = oddsProb(odds);
@@ -175,7 +176,7 @@ function readHash() {
   const params = new URLSearchParams(q || "");
   const parts = path.split("/");
   if (parts[0] === "game" && parts[1]) { S.view = "game"; S.gameId = parts[1]; S.week = Number(parts[1].split("_")[1]) || S.week; }
-  else if (["games", "props", "rankings", "settings"].includes(parts[0])) S.view = parts[0];
+  else if (["games", "bets", "props", "rankings", "settings"].includes(parts[0])) S.view = parts[0];
   if (params.get("week")) S.week = Number(params.get("week"));
 }
 function go(view, extra = {}) { Object.assign(S, { view }, extra); setHash(); render(); }
@@ -212,6 +213,7 @@ async function render() {
     if (S.view === "games") await renderGames();
     else if (S.view === "game") await renderGame();
     else if (S.view === "props") await renderProps();
+    else if (S.view === "bets") await renderBets();
     else if (S.view === "rankings") await renderRankings();
     else if (S.view === "settings") await renderSettings();
   } catch (e) {
@@ -758,7 +760,7 @@ async function renderProps() {
   const ladderHint = f.prop ? P.prop_types[f.prop].ladder.join(", ") : "";
   $app.innerHTML = `
     <div class="panel"><div class="panel-head"><h3>Player props · ${esc(S.weeks.weeks.find((w) => w.week === S.week)?.label || "")}</h3>
-      <button id="reset">Reset filters</button></div>
+      <span class="chips"><button id="p-save">★ Save filter</button><button id="reset">Reset filters</button></span></div>
     <details class="filter-box" ${(S.filtersOpen ?? !isMobile()) ? "open" : ""}><summary>Filters</summary>
     <div class="filters">
       <label>Search player<input id="f-search" value="${esc(f.search)}" placeholder="Name…"></label>
@@ -789,6 +791,7 @@ async function renderProps() {
       <b>Est. odds</b> come from ${CFG.oddsSrc === "sim" ? "the <b>sim</b> (calibrated; players without a sim use the rough estimate)" : `the <b>rough estimate</b>: his weighted average (${CFG.wL5}% last 5, ${CFG.wL10}% last 10, ${CFG.wS}% season), how games spread around that level for similar players in earlier weeks, blended with his L10 hit rate`}. Change it in Settings. Use the odds range to hide legs like -2000.
       ${P.sim_n ? `<b>Sim</b> = how often he cleared the line across ${P.sim_n.toLocaleString()} play-by-play simulations of his game, corrected by how earlier weeks' sim percentages actually hit (fair odds next to it). <b>Edge</b> = Sim % minus the ${CFG.edgeRef === "-110" ? "-110 break-even (52.4%)" : "rough estimate's probability"}. If your book pays better than the Sim odds, the bet has value by the sim.` : ""}</div>
     </div>
+    <div id="savedBox"></div>
     <div class="panel" id="propsOut"></div>`;
   const bind = (id, key, num = false, evt = "input") => {
     const e = document.getElementById(id);
@@ -813,6 +816,8 @@ async function renderProps() {
       dvpMin: 0, styleMin: 0, minSnap: 0, hideInj: CFG.hideInj, homeAway: "", minImplied: "", search: "", oddsMin: "", oddsMax: "", minSim: 0, minEdge: "" });
     renderProps();
   };
+  document.getElementById("p-save").onclick = () => saveFilter("props", S.f);
+  renderSaved("props");
   drawProps(P);
 }
 
@@ -839,6 +844,279 @@ function drawProps(P) {
   if (ms) ms.onchange = () => { S.sort = { key: ms.value, dir: -1 }; drawProps(P); };
   const more = document.getElementById("more");
   if (more) more.onclick = () => { S.limit += 150; drawProps(P); };
+}
+
+// ---------------------------------------------------------------- game bets
+const BET_TYPES = { win: "Moneyline", cover: "Spread", alt_spread: "Alt spreads", over: "Total", alt_total: "Alt totals", team_total: "Team totals" };
+const BF_DEFAULT = { types: ["win", "cover", "over"], game: "", team: "", side: "", minSim: 50, maxSim: 100, minEdge: "", priced: false,
+  oddsMin: "", oddsMax: "", rest: "", roof: "", minWind: "", div: "", model: "", minTotal: "", maxTotal: "", sort: "p" };
+S.bf = { ...BF_DEFAULT, types: [...BF_DEFAULT.types] };
+const gameStart = (g) => {
+  if (!g.gameday) return null;
+  const mo = Number(g.gameday.slice(5, 7)), dst = mo >= 4 && mo <= 10 || (mo === 11 && Number(g.gameday.slice(8, 10)) < 3) || (mo === 3 && Number(g.gameday.slice(8, 10)) > 9);
+  return new Date(`${g.gameday}T${g.gametime || "13:00"}:00${dst ? "-04:00" : "-05:00"}`);
+};
+function gradeBet(b, hs, as, outcome) {
+  if (hs == null || as == null) return null;
+  const mg = hs - as, tot = hs + as, s = b.s, l = b.l;
+  let x;
+  if ((s === "home" || s === "away") && l == null) x = s === "home" ? mg : -mg;
+  else if (s === "home" || s === "away") x = (s === "home" ? mg : -mg) + l;
+  else if (s === "over" || s === "under") x = s === "over" ? tot - l : l - tot;
+  else { const sc = s.startsWith("home") ? hs : as; x = s.endsWith("_o") ? sc - l : l - sc; }
+  return x === 0 ? null : x > 0;
+}
+function betRows(G, f) {
+  const out = [];
+  for (const g of G) {
+    const sm = g.sim, m = g.market || {}, c = g.ctx || {};
+    if (!sm || !sm.bets) continue;
+    if (f.game && String(g.game_id) !== String(f.game)) continue;
+    if (f.roof === "dome" && !["dome", "closed"].includes(g.roof)) continue;
+    if (f.roof === "outdoors" && ["dome", "closed"].includes(g.roof)) continue;
+    if (f.minWind !== "" && !((c.wind ?? 0) >= Number(f.minWind) && !["dome", "closed"].includes(g.roof))) continue;
+    if (f.div === "yes" && !g.div_game) continue;
+    if (f.div === "no" && g.div_game) continue;
+    if (f.minTotal !== "" && sm.total < Number(f.minTotal)) continue;
+    if (f.maxTotal !== "" && sm.total > Number(f.maxTotal)) continue;
+    for (const b of sm.bets) {
+      const key = b.t;
+      if (!f.types.includes(key)) continue;
+      const side = b.s.startsWith("home") ? "home" : b.s.startsWith("away") ? "away" : null;
+      const team = side ? g[side] : null, opp = side ? g[side === "home" ? "away" : "home"] : null;
+      const isOver = b.s === "over" || b.s.endsWith("_o"), isUnder = b.s === "under" || b.s.endsWith("_u");
+      const fav = side ? (side === "home" ? sm.home_win >= 0.5 : sm.away_win > 0.5) : null;
+      if (f.side === "home" && side !== "home") continue;
+      if (f.side === "away" && side !== "away") continue;
+      if (f.side === "fav" && fav !== true) continue;
+      if (f.side === "dog" && fav !== false) continue;
+      if (f.side === "over" && !isOver) continue;
+      if (f.side === "under" && !isUnder) continue;
+      if (f.team && g.home !== f.team && g.away !== f.team) continue;
+      if (f.team && side && team !== f.team) continue;
+      const rT = side ? c[`${side}_rest`] : null, rO = side ? c[`${side === "home" ? "away" : "home"}_rest`] : null;
+      if (f.rest === "short" && !(rT != null && rT <= 5)) continue;
+      if (f.rest === "bye" && !(rT != null && rT >= 10)) continue;
+      if (f.rest === "rested" && !(rT != null && rO != null && rT > rO)) continue;
+      // simple model agrees: its projected margin is on this side of the bet's line
+      if (f.model && side && g.proj && b.t !== "team_total") {
+        const pm = -g.proj.home_spread, mySide = side === "home" ? pm + (b.l ?? 0) : -pm + (b.l ?? 0);
+        if ((f.model === "agree") !== (mySide > 0)) continue;
+      }
+      if (f.model && (b.s === "over" || b.s === "under") && g.proj) {
+        const d = g.proj.total - b.l;
+        if ((f.model === "agree") !== (b.s === "over" ? d > 0 : d < 0)) continue;
+      }
+      let label, price = null, pair = null;
+      if (b.t === "win") { label = `${team} ML`; price = m[`${side}_ml`]; pair = [m.home_ml, m.away_ml]; }
+      else if (b.t === "cover" || b.t === "alt_spread") {
+        label = `${team} ${signed(b.l)}`;
+        if (b.t === "cover") { pair = [m.home_spread_odds ?? -110, m.away_spread_odds ?? -110]; price = side === "home" ? pair[0] : pair[1]; }
+      } else if (b.t === "over" || b.t === "alt_total") {
+        label = `${isOver ? "Over" : "Under"} ${b.l}`;
+        if (b.t === "over") { pair = [m.over_odds ?? -110, m.under_odds ?? -110]; price = isOver ? pair[0] : pair[1]; }
+      } else label = `${team} ${isOver ? "o" : "u"}${b.l} pts`;
+      let mp = null;
+      if (pair && pair[0] != null && pair[1] != null) { const nv = noVig(pair[0], pair[1]); mp = b.t === "win" ? (side === "home" ? nv[0] : nv[1]) : (b.s === "home" || b.s === "over" ? nv[0] : nv[1]); }
+      const edge = mp == null ? null : b.p - mp;
+      if (b.p * 100 < f.minSim || b.p * 100 > f.maxSim) continue;
+      if (f.priced && price == null) continue;
+      if (f.minEdge !== "" && (edge == null || edge * 100 < Number(f.minEdge))) continue;
+      const odds = price ?? toAmerican(clampP(b.p));
+      if (!oddsOk(odds, f)) continue;
+      out.push({ g, b, key, label, side, team, opp, price, mp, edge, odds, p: b.p, hit: gradeBet(b, g.home_score, g.away_score, g.outcome) });
+    }
+  }
+  return out;
+}
+const tally = (rows, prob = (r) => r.p) => {
+  const R = rows.filter((r) => r.hit != null);
+  return { n: R.length, w: R.filter((r) => r.hit).length, exp: R.length ? mean(R.map(prob)) : null };
+};
+const recHtml = (t) => (t && t.n ? `<b>${t.w}-${t.n - t.w}</b> (${pct(t.w / t.n, 1)}) <span class="muted">sim expected ${pct(t.exp, 1)}</span>` : '<span class="muted">no graded bets yet</span>');
+
+async function renderBets() {
+  const G = await api(`data/w${S.week}/games.json`);
+  const f = S.bf;
+  const teams = [...new Set(G.flatMap((g) => [g.home, g.away]))].sort();
+  const opt = (v, l, cur) => `<option value="${esc(v)}" ${String(cur) === String(v) ? "selected" : ""}>${esc(l)}</option>`;
+  $app.innerHTML = `
+    <div class="panel"><div class="panel-head"><h3>Game bets · ${esc(S.weeks.weeks.find((w) => w.week === S.week)?.label || "")}</h3>
+      <span class="chips"><button id="b-save">★ Save filter</button><button id="b-reset">Reset filters</button></span></div>
+    <details class="filter-box" ${(S.bfOpen ?? !isMobile()) ? "open" : ""}><summary>Filters</summary>
+    <div class="chips" style="margin:6px 0 10px">${Object.entries(BET_TYPES).map(([k, l]) => `<label class="check"><input type="checkbox" data-type="${k}" ${f.types.includes(k) ? "checked" : ""}> ${l}</label>`).join("")}</div>
+    <div class="filters">
+      <label>Game<select id="b-game">${opt("", "All games", f.game)}${G.map((g) => opt(g.game_id, `${g.away} @ ${g.home}`, f.game)).join("")}</select></label>
+      <label>Team<select id="b-team">${opt("", "All teams", f.team)}${teams.map((t) => opt(t, t, f.team)).join("")}</select></label>
+      <label>Side<select id="b-side">${[["", "Any"], ["home", "Home team"], ["away", "Away team"], ["fav", "Sim favorite"], ["dog", "Sim underdog"], ["over", "Overs"], ["under", "Unders"]].map(([v, l]) => opt(v, l, f.side)).join("")}</select></label>
+      <label>Min sim %<input id="b-minSim" type="number" min="0" max="100" step="5" value="${f.minSim}"></label>
+      <label>Max sim %<input id="b-maxSim" type="number" min="0" max="100" step="5" value="${f.maxSim}"></label>
+      <label>Min edge vs market<select id="b-minEdge">${[["", "Any"], ["0", "+0%"], ["3", "+3%"], ["5", "+5%"], ["8", "+8%"], ["10", "+10%"]].map(([v, l]) => opt(v, l, f.minEdge)).join("")}</select></label>
+      <label>Odds from (most favored)<select id="b-oddsMin">${opt("", "Any", f.oddsMin)}${[-500, -300, -200, -150, -120, -110, 100].map((o) => opt(o, fmtOdds(o), f.oddsMin)).join("")}</select></label>
+      <label>Odds to (longest)<select id="b-oddsMax">${opt("", "Any", f.oddsMax)}${[-150, -110, 100, 120, 150, 200, 300, 500].map((o) => opt(o, fmtOdds(o), f.oddsMax)).join("")}</select></label>
+      <label>Rest<select id="b-rest">${[["", "Any"], ["short", "Team on a short week"], ["bye", "Team off a bye"], ["rested", "Team more rested"]].map(([v, l]) => opt(v, l, f.rest)).join("")}</select></label>
+      <label>Roof<select id="b-roof">${[["", "Any"], ["dome", "Dome / closed"], ["outdoors", "Outdoors"]].map(([v, l]) => opt(v, l, f.roof)).join("")}</select></label>
+      <label>Wind at least (mph)<input id="b-minWind" type="number" min="0" step="5" value="${esc(f.minWind)}"></label>
+      <label>Division game<select id="b-div">${[["", "Any"], ["yes", "Yes"], ["no", "No"]].map(([v, l]) => opt(v, l, f.div)).join("")}</select></label>
+      <label>Simple model<select id="b-model">${[["", "Any"], ["agree", "Agrees with the bet"], ["disagree", "Disagrees"]].map(([v, l]) => opt(v, l, f.model)).join("")}</select></label>
+      <label>Sim total points ≥<input id="b-minTotal" type="number" step="0.5" value="${esc(f.minTotal)}"></label>
+      <label>Sim total points ≤<input id="b-maxTotal" type="number" step="0.5" value="${esc(f.maxTotal)}"></label>
+      <label class="check"><input id="b-priced" type="checkbox" ${f.priced ? "checked" : ""}> Only bets with a real market price</label>
+      <label>Sort<select id="b-sort">${[["p", "Sim %"], ["edge", "Edge vs market"], ["odds", "Most favored odds"], ["time", "Start time"]].map(([v, l]) => opt(v, l, f.sort)).join("")}</select></label>
+    </div>
+    <div class="note">Sim % = how often the bet won across the simulations (with the game-bet correction where it has tested better; pushes excluded). Market lines and prices come from nflverse (closing lines; −110 when no price is listed) for the moneyline, spread and total; alt spreads/totals (market line ± 3 and 7) and team totals (at the market-implied score) are sim-only, shown with fair odds. Edge = sim % minus the market's no-vig chance.</div>
+    </details></div>
+    <div id="savedBox"></div>
+    <div class="panel" id="betsOut"></div>`;
+  const val = (id) => document.getElementById(id);
+  const upd = (id, key, num = false, evt = "change") => val(id).addEventListener(evt, () => {
+    const e = val(id); f[key] = e.type === "checkbox" ? e.checked : num ? (e.value === "" ? 0 : Number(e.value)) : e.value; drawBets(G);
+  });
+  upd("b-game", "game"); upd("b-team", "team"); upd("b-side", "side"); upd("b-minSim", "minSim", true, "input"); upd("b-maxSim", "maxSim", true, "input");
+  upd("b-minEdge", "minEdge"); upd("b-oddsMin", "oddsMin"); upd("b-oddsMax", "oddsMax"); upd("b-rest", "rest"); upd("b-roof", "roof"); upd("b-minWind", "minWind", false, "input"); upd("b-div", "div"); upd("b-model", "model");
+  upd("b-minTotal", "minTotal", false, "input"); upd("b-maxTotal", "maxTotal", false, "input"); upd("b-priced", "priced"); upd("b-sort", "sort");
+  $app.querySelectorAll("[data-type]").forEach((c) => c.addEventListener("change", () => {
+    f.types = [...$app.querySelectorAll("[data-type]:checked")].map((x) => x.dataset.type); drawBets(G);
+  }));
+  const fb = $app.querySelector(".filter-box");
+  fb.addEventListener("toggle", () => { S.bfOpen = fb.open; });
+  val("b-reset").onclick = () => { S.bf = { ...BF_DEFAULT, types: [...BF_DEFAULT.types] }; renderBets(); };
+  val("b-save").onclick = () => saveFilter("bets", S.bf);
+  renderSaved("bets");
+  drawBets(G);
+}
+function drawBets(G) {
+  const f = S.bf, rows = betRows(G, f);
+  const key = { p: (r) => r.p, edge: (r) => r.edge ?? -9, odds: (r) => oddsProb(r.odds), time: (r) => -(gameStart(r.g)?.getTime() || 0) }[f.sort] || ((r) => r.p);
+  rows.sort((a, b) => key(b) - key(a));
+  const t = tally(rows);
+  const box = document.getElementById("betsOut");
+  const res = (r) => (r.g.home_score == null ? "" : r.hit == null ? '<span class="muted">push</span>' : r.hit ? '<span style="color:var(--good)">✔</span>' : '<span style="color:var(--critical)">✖</span>');
+  const gl = (g) => `${g.away} @ ${g.home}${g.home_score != null ? ` <span class="muted">${g.away_score}-${g.home_score}</span>` : ` <span class="muted">${kickoff(g)}</span>`}`;
+  box.innerHTML = `<div class="summary-bar"><span><b>${rows.length}</b> bets match</span>${t.n ? `<span>Results this day: ${recHtml(t)}</span>` : ""}</div>
+    ${isMobile() ? rows.slice(0, 300).map((r) => `<div class="pcard"><div class="pc-top"><div><div class="pl-name">${esc(r.label)} ${res(r)}</div><div class="pl-sub">${gl(r.g)}</div></div>
+        <div class="pc-score"><b>${pct(r.p)}</b><span class="pl-sub">sim</span></div></div>
+        <div class="pc-sim">Fair ${fmtOdds(toAmerican(clampP(r.p)))}${r.price != null ? ` · market <b>${fmtOdds(r.price)}</b> (${pct(r.mp)}) · Edge ${edgeHtml(r.edge)}` : ' · <span class="muted">sim-only line</span>'}</div></div>`).join("")
+    : `<table class="data"><tr><th>Game</th><th>Bet</th><th>Sim %</th><th>Fair odds</th><th>Market</th><th>No-vig</th><th>Edge</th><th>Result</th></tr>
+      ${rows.slice(0, 400).map((r) => `<tr><td>${gl(r.g)}</td><td><b>${esc(r.label)}</b></td><td class="num"><b>${pct(r.p, 1)}</b></td><td class="num">${fmtOdds(toAmerican(clampP(r.p)))}</td>
+        <td class="num">${r.price != null ? fmtOdds(r.price) : '<span class="muted">–</span>'}</td><td class="num">${r.mp != null ? pct(r.mp, 1) : "–"}</td><td class="num">${edgeHtml(r.edge)}</td><td>${res(r)}</td></tr>`).join("")}</table>`}
+    ${rows.length > 400 ? `<div class="muted">Showing the first 400; narrow the filters to see the rest.</div>` : ""}`;
+}
+
+// ---------------------------------------------------------------- saved filters
+const SAVED_KEY = "eb-nfl-saved";
+const loadSaved = () => { try { return JSON.parse(localStorage.getItem(SAVED_KEY) || "[]"); } catch (e) { return []; } };
+const storeSaved = (a) => localStorage.setItem(SAVED_KEY, JSON.stringify(a));
+const UNIT = "weeks";
+const BACKFILL_RANGES = [[3, "Last 3 weeks"], [6, "Last 6 weeks"], [0, "Whole season"]];
+function saveFilter(kind, f) {
+  const name = prompt("Name this filter:", kind === "bets" ? "My game bets" : "My props");
+  if (!name) return;
+  const copy = JSON.parse(JSON.stringify(f));
+  copy.game = "";  // a single game doesn't carry over to other days
+  const all = loadSaved();
+  all.push({ id: Date.now().toString(36), name: name.trim(), kind, f: copy, saved: new Date().toISOString() });
+  storeSaved(all);
+  S.savedOpen = true;
+  renderSaved(kind);
+}
+const finishedPeriods = () => S.weeks.weeks.map((w) => w.week).filter((k) => Number(k) <= Number(S.weeks.current));
+async function periodRows(kind, f, key) {
+  if (kind === "bets") return betRows(await api(`data/w${key}/games.json`), f);
+  const P = await getProps(key);
+  return buildRows(P, f);
+}
+const propProb = (r) => r.sp ?? r.ep;
+async function backfill(entry, range) {
+  let keys = finishedPeriods();
+  if (range) keys = keys.slice(-range - 1);
+  const rows = [];
+  for (const k of keys) {
+    try { rows.push(...(await periodRows(entry.kind, entry.f, k))); } catch (e) { /* missing day */ }
+  }
+  return tally(rows, entry.kind === "bets" ? (r) => r.p : propProb);
+}
+async function sinceSaved(entry) {
+  let idx;
+  try { idx = await api("data/locked/index.json"); } catch (e) { return null; }
+  const savedAt = new Date(entry.saved), day0 = entry.saved.slice(0, 10);
+  const rows = [];
+  for (const k of idx.days) {
+    if (String(k) < day0 && !/^\d+$/.test(k)) continue;
+    let L, cur;
+    try { L = await api(`data/locked/${k}.json`); cur = await api(`data/w${k}/games.json`); } catch (e) { continue; }
+    const fin = Object.fromEntries(cur.filter((g) => g.home_score != null).map((g) => [String(g.game_id), g]));
+    const gids = Object.keys(L.games).filter((gid) => fin[gid] && gameStart(L.games[gid]) >= savedAt);
+    if (!gids.length) continue;
+    if (entry.kind === "bets") {
+      const G = gids.map((gid) => ({ ...L.games[gid], home_score: fin[gid].home_score, away_score: fin[gid].away_score, outcome: fin[gid].outcome }));
+      rows.push(...betRows(G, entry.f));
+    } else {
+      const P = await getProps(k);
+      const act = {};
+      for (const p of P.players) for (const [key, pr] of Object.entries(p.props)) act[`${p.game_id}|${p.id}|${key}`] = pr.actual;
+      const players = gids.flatMap((gid) => (L.players[gid] || []).map((p) => {
+        const q = JSON.parse(JSON.stringify(p));
+        for (const [key, pr] of Object.entries(q.props)) pr.actual = act[`${gid}|${q.id}|${key}`] ?? null;
+        return q;
+      }));
+      rows.push(...buildRows({ ...L.meta, games: [], players }, { ...entry.f, game: "" }));
+    }
+  }
+  return tally(rows, entry.kind === "bets" ? (r) => r.p : propProb);
+}
+function describeFilter(e) {
+  const f = e.f, bits = [];
+  if (e.kind === "bets") {
+    bits.push(f.types.map((t) => BET_TYPES[t] || t).join(", "));
+    if (f.side) bits.push(f.side); if (f.team) bits.push(f.team);
+    if (f.minSim) bits.push(`sim ≥ ${f.minSim}%`); if (f.maxSim < 100) bits.push(`sim ≤ ${f.maxSim}%`);
+    if (f.minEdge !== "") bits.push(`edge ≥ ${f.minEdge}%`); if (f.priced) bits.push("priced only");
+    if (f.rest) bits.push(f.rest); if (f.roof) bits.push(f.roof); if (f.minWind !== "") bits.push(`wind ≥ ${f.minWind}`);
+    if (f.div) bits.push(`division: ${f.div}`); if (f.model) bits.push(`simple model ${f.model}s`);
+  } else {
+    bits.push(f.prop || "all props"); if (f.pos) bits.push(f.pos); if (f.team) bits.push(f.team); bits.push(f.mode);
+    if (f.minHit) bits.push(`hit ≥ ${f.minHit}% (${f.window})`); if (f.minSim) bits.push(`sim ≥ ${f.minSim}%`);
+    if (f.minEdge !== "") bits.push(`edge ≥ ${f.minEdge}%`); if (f.dvpMin) bits.push(`vs pos ≥ ${f.dvpMin}`); if (f.styleMin) bits.push(`vs style ≥ ${f.styleMin}`);
+  }
+  if (f.oddsMin !== "" || f.oddsMax !== "") bits.push(`odds ${f.oddsMin || "any"} to ${f.oddsMax || "any"}`);
+  return bits.join(" · ");
+}
+function renderSaved(kind) {
+  const box = document.getElementById("savedBox");
+  if (!box) return;
+  const all = loadSaved().filter((e) => e.kind === kind);
+  if (!all.length) { box.innerHTML = ""; return; }
+  box.innerHTML = `<details class="panel" ${S.savedOpen ? "open" : ""} id="savedDet"><summary><b>Saved ${kind === "bets" ? "game-bet" : "prop"} filters (${all.length})</b></summary>
+    <div class="chips" style="margin:8px 0"><label>Backfill over <select id="sv-range">${BACKFILL_RANGES.map(([v, l]) => `<option value="${v}" ${String(S.svRange ?? BACKFILL_RANGES[1][0]) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <button id="sv-check">Check backfilled records</button></div>
+    <table class="data"><tr><th>Filter</th><th>Since saved (locked picks)</th><th>Backfilled</th><th></th></tr>
+    ${all.map((e) => `<tr><td><b>${esc(e.name)}</b><div class="pl-sub">${esc(describeFilter(e))}</div><div class="pl-sub">saved ${new Date(e.saved).toLocaleDateString()}</div></td>
+      <td id="ss-${e.id}"><span class="muted">…</span></td><td id="bf-${e.id}"><span class="muted">tap Check</span></td>
+      <td class="nowrap"><button data-apply="${e.id}">Apply</button> <button data-del="${e.id}">✕</button></td></tr>`).join("")}</table>
+    <div class="note"><b>Since saved</b> grades only games that started after you saved the filter, using the sim exactly as it was locked before each game — the honest record. <b>Backfilled</b> applies the filter to earlier ${UNIT} as they're shown now (re-run with today's settings), so it's quicker but a little flattering. Hit rate only; pushes don't count.</div></details>`;
+  const det = document.getElementById("savedDet");
+  det.addEventListener("toggle", () => { S.savedOpen = det.open; });
+  box.querySelectorAll("[data-apply]").forEach((b) => b.onclick = () => {
+    const e = all.find((x) => x.id === b.dataset.apply);
+    if (kind === "bets") { S.bf = { ...BF_DEFAULT, ...JSON.parse(JSON.stringify(e.f)) }; renderBets(); }
+    else { Object.assign(S.f, JSON.parse(JSON.stringify(e.f))); renderProps(); }
+  });
+  box.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => {
+    if (!confirm("Delete this saved filter?")) return;
+    storeSaved(loadSaved().filter((x) => x.id !== b.dataset.del)); renderSaved(kind);
+  });
+  document.getElementById("sv-range").onchange = (ev) => { S.svRange = Number(ev.target.value); };
+  document.getElementById("sv-check").onclick = async () => {
+    const range = Number(document.getElementById("sv-range").value);
+    for (const e of all) {
+      const cell = document.getElementById(`bf-${e.id}`);
+      if (!cell) continue;
+      cell.innerHTML = '<span class="muted">checking…</span>';
+      cell.innerHTML = recHtml(await backfill(e, range));
+    }
+  };
+  (async () => { for (const e of all) { const c = document.getElementById(`ss-${e.id}`); if (c) { const t = await sinceSaved(e); c.innerHTML = t ? recHtml(t) : '<span class="muted">no locked picks yet</span>'; } } })();
 }
 
 // ---------------------------------------------------------------- settings

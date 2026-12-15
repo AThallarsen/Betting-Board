@@ -18,7 +18,7 @@ from pathlib import Path
 from app import gamecal
 from app.locked import Locker, now as locked_now
 from app.sports.nhl import data, odds
-from app.sports.nhl.service import NHLService, apply_game_cal, cal_pairs, game_pairs
+from app.sports.nhl.service import NHLService, apply_game_cal, cal_pairs, game_pairs, make_bets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("build_nhl")
@@ -107,7 +107,13 @@ def main():
         gp = game_pairs(games)
         gcal = gwf.current()
         for g in games:
-            apply_game_cal(g.get("sim"), gcal)
+            sm = g.get("sim")
+            if not sm:
+                continue
+            bets = make_bets(sm, gcal)
+            apply_game_cal(sm, gcal)
+            bets += [{"t": "reg3", "s": k, "l": None, "p": round(float(sm[f"reg_{k}"]), 4)} for k in ("home", "away", "tie")]
+            sm["bets"] = bets
             if str(g["game_id"]) in details:
                 apply_game_cal(details[str(g["game_id"])].get("sim"), gcal)
         gwf.add(gp)

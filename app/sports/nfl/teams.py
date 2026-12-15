@@ -223,6 +223,8 @@ def market(game: pd.Series) -> dict:
         "away_ml": _num(game.get("away_moneyline")),
         "home_implied": None, "away_implied": None,
         "home_win_prob": None, "away_win_prob": None,
+        "home_spread_odds": _num(game.get("home_spread_odds")), "away_spread_odds": _num(game.get("away_spread_odds")),
+        "over_odds": _num(game.get("over_odds")), "under_odds": _num(game.get("under_odds")),
     }
     if spread is not None and total is not None:
         out["home_implied"] = round((total + spread) / 2, 1)

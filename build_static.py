@@ -183,21 +183,58 @@ def _cond(a, b):
     return None if a is None or b is None or a + b <= 0 else a / (a + b)
 
 
+def _hist_p(h, lo, cond):
+    """P(cond(value)) / P(not push) from a histogram starting at value `lo`; cond returns +1 win, 0 push, -1 loss."""
+    h = np.asarray(h or [], float)
+    if h.sum() <= 0:
+        return None
+    v = np.arange(lo, lo + len(h))
+    c = np.array([cond(x) for x in v])
+    w, l = h[c > 0].sum(), h[c < 0].sum()
+    return None if w + l <= 0 else float(w / (w + l))
+
+
+def make_bets(g, cal=None) -> list:
+    """Every game bet the sim prices: moneyline, spread and total at the market line, alt spreads and
+    totals (market line +/- 3 and 7), team totals at the market-implied number. Pushes excluded."""
+    s, m = g.get("sim"), g.get("market") or {}
+    if not s:
+        return []
+    raw = s.get("raw") or s
+    out = gamecal.two_way("win", None, raw["home_win"], "home", "away", cal=cal)
+    hm, ht = s.get("hist_margin"), s.get("hist_total")
+    base_sp = m.get("home_spread") if m.get("home_spread") is not None else -s.get("spread", 0)
+    if m.get("home_spread") is not None:
+        out += gamecal.two_way("cover", base_sp, _cond(raw.get("home_cover"), raw.get("away_cover")), "home", "away", -base_sp,
+                               cal=cal, extra={"main": 1})
+    for d in (-7, -3, 3, 7):
+        L = base_sp + d
+        p = _hist_p(hm, -35, lambda x, L=L: np.sign(x + L))
+        out += gamecal.two_way("alt_spread", L, p, "home", "away", -L, cal=cal)
+    base_t = m.get("total") if m.get("total") is not None else round(s.get("total", 44) * 2) / 2
+    if m.get("total") is not None:
+        out += gamecal.two_way("over", base_t, _cond(raw.get("over"), raw.get("under")), "over", "under", cal=cal, extra={"main": 1})
+    for d in (-7, -3, 3, 7):
+        L = base_t + d
+        out += gamecal.two_way("alt_total", L, _hist_p(ht, 10, lambda x, L=L: np.sign(x - L)), "over", "under", cal=cal)
+    for side in ("home", "away"):
+        imp = m.get(f"{side}_implied")
+        if imp is None:
+            imp = s.get(f"{side}_pts")
+        if imp is None:
+            continue
+        L = math.floor(imp) + 0.5
+        out += gamecal.two_way("team_total", L, _hist_p(s.get(f"hist_{side}"), 0, lambda x, L=L: np.sign(x - L)),
+                               f"{side}_o", f"{side}_u", cal=cal)
+    return out
+
+
 def game_pairs(games) -> list:
-    """(market, raw sim p, result) for finished games: win, cover and over at the market lines."""
+    """(market, raw sim p, result) for finished games, for the walk-forward correction."""
     out = []
     for g in games:
-        s, m = g.get("sim"), g["market"]
-        if not s or g.get("home_score") is None:
-            continue
-        mg = g["home_score"] - g["away_score"]
-        tot = g["home_score"] + g["away_score"]
-        if mg != 0:
-            out.append(("win", s["home_win"], float(mg > 0)))
-        if m.get("home_spread") is not None and mg + m["home_spread"] != 0:
-            out.append(("cover", _cond(s.get("home_cover"), s.get("away_cover")), float(mg + m["home_spread"] > 0)))
-        if m.get("total") is not None and tot != m["total"]:
-            out.append(("over", _cond(s.get("over"), s.get("under")), float(tot > m["total"])))
+        if g.get("sim") and g.get("home_score") is not None:
+            out += gamecal.bet_pairs(make_bets(g), g["home_score"], g["away_score"])
     return out
 
 
@@ -265,11 +302,23 @@ def main():
         props = svc.props(wk)
         props["rough_shape"] = odds.shape_tables(shape_pairs, wk)
         props["sim_cal"] = odds.fit_calibration(cpairs)
+        # game details first: the bet list needs their score distributions and context
+        dets = {g["game_id"]: svc.game_detail(g["game_id"]) for g in games}
+        for g in games:
+            det, sm = dets.get(g["game_id"]) or {}, g.get("sim")
+            ds, v = det.get("sim") or {}, det.get("venue") or {}
+            if sm:
+                for k in ("hist_margin", "hist_total", "hist_home", "hist_away"):
+                    sm[k] = ds.get(k)
+            g["ctx"] = {k: v.get(k) for k in ("home_rest", "away_rest", "temp", "wind", "surface", "home_qb", "away_qb")}
         # game bets: correction learned from earlier weeks, only where it has been helping
         gp = game_pairs(games)
         gcal = gwf.current()
         for g in games:
-            apply_game_cal(g.get("sim"), gcal)
+            if g.get("sim"):
+                bets = make_bets(g, gcal)
+                apply_game_cal(g["sim"], gcal)
+                g["sim"]["bets"] = bets
         locker.update(str(wk), games, props, _kickoff, now)
         gr = locker.graded(str(wk), games, props)
         if gr:
@@ -281,7 +330,7 @@ def main():
             past.append((games, props))
         write(data / f"w{wk}" / "rankings.json", svc.team_rankings(wk))
         for g in games:
-            det = svc.game_detail(g["game_id"])
+            det = dets[g["game_id"]]
             apply_game_cal(det.get("sim"), gcal)
             write(data / "game" / f"{g['game_id']}.json", det)
         gwf.add(gp)

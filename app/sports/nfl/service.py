@@ -123,8 +123,8 @@ class NFLService:
         for _, g in self._week_games(week).iterrows():
             hq, aq = self._starting_qb(g, "home", week), self._starting_qb(g, "away", week)
             wind = g.get("wind") if g.get("roof") not in ("dome", "closed") else None
-            H = ctx.team_side(g["home_team"], g["away_team"], hq, out_set, True, wind)
-            A = ctx.team_side(g["away_team"], g["home_team"], aq, out_set, False, wind)
+            H = ctx.team_side(g["home_team"], g["away_team"], hq, out_set, True, wind, sim.game_extra(g, "home"))
+            A = ctx.team_side(g["away_team"], g["home_team"], aq, out_set, False, wind, sim.game_extra(g, "away"))
             raw[g["game_id"]] = (g, sim.simulate_game(ctx, H, A, g["game_id"], n))
 
         # Points scale learned walk-forward from ACTUAL final scores (sim_params.json);
@@ -156,6 +156,8 @@ class NFLService:
                 "market_home_win": mk["home_win_prob"],
                 "hist_margin": np.bincount((np.clip(m, -35, 35) + 35).astype(int), minlength=71).tolist(),
                 "hist_total": np.bincount((np.clip(tot, 10, 80) - 10).astype(int), minlength=71).tolist(),
+                "hist_home": np.bincount(np.clip(hs, 0, 70).astype(int), minlength=71).tolist(),
+                "hist_away": np.bincount(np.clip(as_, 0, 70).astype(int), minlength=71).tolist(),
                 "scale": round(k, 3),
                 "log": res["log"],
             }

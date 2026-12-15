@@ -96,3 +96,55 @@ class WalkForward:
     def summary(self) -> dict:
         return {m: {"n": s[0], "ll_raw": round(s[1] / s[0], 4), "ll_cal": round(s[2] / s[0], 4)}
                 for m, s in self.score.items() if s[0]}
+
+
+# ---------------------------------------------------------------- bets
+def grade(b: dict, hs, as_, outcome=None):
+    """1 = won, 0 = lost, None = push / not gradable. b = {"t", "s", "l"}."""
+    if hs is None or as_ is None:
+        return None
+    mg, tot = hs - as_, hs + as_
+    s, l = b["s"], b.get("l")
+    if b["t"] == "reg3":
+        if outcome is None:
+            return None
+        reg = outcome == "REG"
+        return float((s == "tie" and not reg) or (reg and ((s == "home" and mg > 0) or (s == "away" and mg < 0))))
+    if s in ("home", "away") and l is None:          # moneyline
+        x = mg if s == "home" else -mg
+        return None if x == 0 else float(x > 0)
+    if s in ("home", "away"):                          # spread / puck line, l = that side's line
+        x = (mg if s == "home" else -mg) + l
+    elif s in ("over", "under"):
+        x = (tot - l) if s == "over" else (l - tot)
+    else:                                              # team totals: home_o / home_u / away_o / away_u
+        sc = hs if s.startswith("home") else as_
+        x = (sc - l) if s.endswith("_o") else (l - sc)
+    return None if x == 0 else float(x > 0)
+
+
+def two_way(t, line_a, p_a, side_a, side_b, line_b=None, cal=None, extra=None):
+    """Both sides of a two-way bet; p_a = chance side A wins (pushes excluded), corrected if `cal` has `t`."""
+    if p_a is None:
+        return []
+    p = apply(cal, t, p_a) if cal else p_a
+    e = {"grp": f"{t}:{side_a}:{line_a}", **(extra or {})}
+    return [{"t": t, "s": side_a, "l": line_a, "p": round(float(p), 4), "raw": round(float(p_a), 4), **e},
+            {"t": t, "s": side_b, "l": line_b if line_b is not None else line_a, "p": round(1 - float(p), 4),
+             "raw": round(1 - float(p_a), 4), **e}]
+
+
+def bet_pairs(bets, hs, as_, outcome=None) -> list:
+    """(type, raw p, result) for the first side of every two-way bet (the side the correction is fit on)."""
+    out, seen = [], set()
+    for b in bets:
+        if b["t"] == "reg3":
+            continue
+        k = b.get("grp")
+        if k in seen:
+            continue
+        seen.add(k)
+        y = grade(b, hs, as_, outcome)
+        if y is not None:
+            out.append((b["t"], b["raw"], y))
+    return out

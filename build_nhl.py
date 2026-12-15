@@ -5,6 +5,7 @@ if this fails, the NFL site still deploys unchanged).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import math
@@ -14,6 +15,7 @@ import time
 from multiprocessing import Pool
 from pathlib import Path
 
+from app.locked import Locker, now as locked_now
 from app.sports.nhl import data, odds
 from app.sports.nhl.service import NHLService, cal_pairs
 
@@ -92,10 +94,17 @@ def main():
     with Pool(int(os.environ.get("NHL_WORKERS", 4))) as pool:
         results = pool.map(_day, jobs, chunksize=1)
 
-    cpairs, past = [], []
+    locker = Locker("nhl", "nhl/")
+    now = locked_now()
+    start_of = lambda g: dt.datetime.fromisoformat(g["start"].replace("Z", "+00:00")) if g.get("start") else None
+    cpairs, past, locked_past = [], [], []
     for d, (games, props, details, ranks) in zip(days, results):
         wk = d["week"]
         props["sim_cal"] = odds.fit_calibration(cpairs)  # only earlier days
+        locker.update(wk, games, props, start_of, now)
+        gr = locker.graded(wk, games, props)
+        if gr:
+            locked_past.append(gr)
         write(out / f"w{wk}" / "games.json", games)
         write(out / f"w{wk}" / "props.json", props)
         write(out / f"w{wk}" / "rankings.json", ranks)
@@ -108,6 +117,8 @@ def main():
     write(out / "weeks.json", {"weeks": [{"week": d["week"], "label": d["label"]} for d in days], "current": current,
                                "built_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())})
     write(out / "track.json", svc.track_record(past))
+    locker.save(out / "locked", write)
+    write(out / "track_locked.json", svc.track_record(locked_past) if locked_past else {"weeks": 0})
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file()) / 1e6
     log.info("NHL built %s in %.0fs, %.1f MB", OUT, time.time() - t0, size)
 

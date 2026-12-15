@@ -8,3 +8,4 @@ data_cache/
 site/
 *.zip
 .nhl_cache/
+.locked_cache/

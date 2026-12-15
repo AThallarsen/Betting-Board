@@ -847,7 +847,8 @@ async function renderSettings() {
   try { T = await api("data/track.json"); } catch (e) { /* older build */ }
   const num = (id, v, lab, hint = "") => `<label>${lab}<input id="${id}" type="number" min="0" max="100" step="5" value="${v}">${hint ? `<span class="tiny muted">${hint}</span>` : ""}</label>`;
   const sel = (id, v, opts, lab) => `<label>${lab}<select id="${id}">${opts.map(([k, l]) => `<option value="${k}" ${String(v) === String(k) ? "selected" : ""}>${l}</option>`).join("")}</select></label>`;
-  let track = '<div class="muted">No track record yet.</div>';
+  const trackHtml = (T) => {
+    let track = '<div class="muted">No track record yet.</div>';
   if (T && T.props && T.props.n) {
     const pr = T.props;
     track = `<div class="chips" style="margin-bottom:10px">
@@ -865,6 +866,12 @@ async function renderSettings() {
       ${T.games && T.games.n ? `<div style="margin-top:10px">Games (${T.games.n}): sim picks against the spread when it disagrees with Vegas by 2+ pts went <b>${T.games.ats}</b>; totals when 3+ pts apart <b>${T.games.ou}</b>. Straight-up winner right <b>${pct(T.games.su, 1)}</b> (Vegas favorite: ${pct(T.games.su_vegas, 1)}).</div>` : ""}
       <div class="note">Every past week only used games before that week: the sim, its calibration and the rough estimate's player-spread tables. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
   }
+    return track;
+  };
+  let TL = null;
+  try { TL = await api("data/track_locked.json"); } catch (e) { /* older build */ }
+  const track = trackHtml(T);
+  const trackL = TL && TL.props && TL.props.n ? trackHtml(TL) : '<div class="muted">Nothing graded yet. Every build freezes the last sim published before each game starts; those picks are graded here once the games are final. This record starts with games played after this feature went live.</div>';
   $app.innerHTML = `<div class="panel"><h3>Settings</h3>
     <div class="filters">
       ${sel("c-oddsSrc", CFG.oddsSrc, [["sim", "Sim (calibrated)"], ["rough", "Rough estimate (stats only)"]], "Est. odds come from")}
@@ -877,7 +884,8 @@ async function renderSettings() {
     </div>
     <div class="chips" style="margin-top:12px"><button class="primary" id="c-save">Save</button><button id="c-reset">Reset to defaults</button><span class="muted tiny" id="c-msg"></span></div>
     <div class="note">Saved on this phone only. <b>Sim</b> odds are the play-by-play simulation, corrected by how its percentages hit in earlier weeks; it has been the more accurate of the two (see track record). <b>Rough</b> uses only his stat lines: the weighted average below (10/20/70 tested best against actual results), how outcomes spread around that level for similar players, and his L10 hit rate. Weights don't need to add to 100.</div></div>
-    <div class="panel"><h3>Sim track record</h3>${track}</div>`;
+    <div class="panel"><h3>Locked pre-game picks (graded blind)</h3><div class="note" style="margin:0 0 10px">The honest record: the sim exactly as published before each game started, never re-run. The record below re-runs past games with today's settings, so it flatters the sim a little.</div>${trackL}</div>
+    <div class="panel"><h3>Sim track record (re-run with current settings)</h3>${track}</div>`;
   const val = (id) => document.getElementById(id);
   val("c-save").onclick = () => {
     const n = (id, d) => (val(id).value === "" ? d : Math.max(0, Number(val(id).value)));

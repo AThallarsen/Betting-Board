@@ -27,6 +27,13 @@ jobs:
           python-version: "3.13"
           cache: pip
       - run: pip install -r requirements.txt
+      # locked pre-game picks: earlier snapshots are kept between runs here
+      # (and re-read from the live site if this cache is ever missing)
+      - uses: actions/cache@v4
+        with:
+          path: .locked_cache
+          key: locked-${{ github.run_id }}
+          restore-keys: locked-
       - run: python build_static.py
       # NHL is built separately; if it fails, the NFL site still deploys unchanged.
       - uses: actions/cache@v4

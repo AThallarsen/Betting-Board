@@ -6,6 +6,7 @@ write JSON + front-end files into ./site (served by GitHub Pages).
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import math
@@ -15,6 +16,9 @@ import time
 from pathlib import Path
 
 import numpy as np
+from zoneinfo import ZoneInfo
+
+from app.locked import Locker, now as locked_now
 
 from app.sports.nfl import odds
 from app.sports.nfl.players import PROPS
@@ -174,6 +178,14 @@ def track_record(past):
     return out
 
 
+def _kickoff(g):
+    try:
+        t = dt.datetime.fromisoformat(f"{g['gameday']}T{g.get('gametime') or '13:00'}")
+    except (TypeError, ValueError, KeyError):
+        return None
+    return t.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(dt.timezone.utc)
+
+
 def main():
     t0 = time.time()
     season = int(os.environ["NFL_SEASON"]) if os.environ.get("NFL_SEASON") else None
@@ -203,13 +215,19 @@ def main():
     # walk-forward odds models: each week only learns from the weeks before it
     shape_pairs = odds.shape_pairs(svc.logs)
     cpairs: list = []
-    past = []
+    past, locked_past = [], []
+    locker = Locker("nfl", "")
+    now = locked_now()
     for w in weeks["weeks"]:
         wk = w["week"]
         games = svc.games(wk)
         props = svc.props(wk)
         props["rough_shape"] = odds.shape_tables(shape_pairs, wk)
         props["sim_cal"] = odds.fit_calibration(cpairs)
+        locker.update(str(wk), games, props, _kickoff, now)
+        gr = locker.graded(str(wk), games, props)
+        if gr:
+            locked_past.append(gr)
         cpairs += cal_pairs(props)
         write(data / f"w{wk}" / "games.json", games)
         write(data / f"w{wk}" / "props.json", props)
@@ -221,6 +239,8 @@ def main():
         log.info("week %s done (%d games)", wk, len(games))
 
     write(data / "track.json", track_record(past))
+    locker.save(data / "locked", write)
+    write(data / "track_locked.json", track_record(locked_past) if locked_past else {"weeks": 0})
 
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file()) / 1e6
     log.info("built %s in %.0fs, %.1f MB", OUT, time.time() - t0, size)

@@ -83,3 +83,24 @@ Season backtest at auto lines (Brier, lower is better): calibrated sim 0.218, ra
 - nflverse has game lines (spread/total/moneyline) but **no player-prop lines**, so prop thresholds are set by you or derived from the player's average.
 - Public play-by-play has no pre-snap alignment. "Slot / middle of field" is inferred from target location and depth, not from charted alignment.
 - Every number on a given week uses only games played before that week.
+
+## NHL (separate section at /nhl/)
+
+Fully independent of the NFL code: its own package (`app/sports/nhl/`), build (`build_nhl.py` → `site/nhl/`),
+front end (`web_nhl/`), settings (saved separately on the phone) and tuner (`tune_nhl.py`, weekly workflow).
+The deploy workflow builds NHL in a separate step with `continue-on-error`, so an NHL failure never stops the NFL site.
+To go back to the NFL-only app at any time: reset `main` to the `nfl-stable` branch (or delete the NFL/NHL tab line in `web/app.js` and the NHL step in `deploy.yml`).
+
+- **Data:** the NHL's free public API (api-web.nhle.com / api.nhle.com): schedules, play-by-play with shot locations,
+  box scores, per-game power-play / even-strength ice time, and the league betting partner's lines for today's games
+  (saved each build so later days keep their pregame line). Two seasons are cached in `.nhl_cache/`.
+- **Expected goals:** logistic model on distance, angle, shot type, rebounds and strength, fit on last season only.
+- **Simulator:** 5-second steps; each team's unblocked attempts at even strength / power play / shorthanded from its own
+  rates vs this opponent (recency-weighted, regressed to league), home ice, back-to-backs, score effects, penalties,
+  pulled goalies, 3-on-3 OT and shootout. Goal chance = xG quality × shooter finishing × opposing goalie (goals saved
+  vs expected). The starting goalie is drawn per sim from each goalie's start chance. Attempts are credited to
+  shooters by their share at that strength (with per-sim ice-time noise), goals by finishing, shots on goal by on-net
+  rate, assists by assist rates. No betting lines are used.
+- **Props:** shots on goal, points, goals, assists, goalie saves; same tools as NFL (hit rates, alt lines, opponent vs
+  position, opponent vs the player's shot zones, rough estimate and calibrated sim, edge, track record).
+- **Tuning:** `python tune_nhl.py` (walk-forward; held-out last ~3 weeks). `python build_nhl.py` to build locally.

@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 from zoneinfo import ZoneInfo
 
+from app import gamecal
 from app.locked import Locker, now as locked_now
 
 from app.sports.nfl import odds
@@ -178,6 +179,45 @@ def track_record(past):
     return out
 
 
+def _cond(a, b):
+    return None if a is None or b is None or a + b <= 0 else a / (a + b)
+
+
+def game_pairs(games) -> list:
+    """(market, raw sim p, result) for finished games: win, cover and over at the market lines."""
+    out = []
+    for g in games:
+        s, m = g.get("sim"), g["market"]
+        if not s or g.get("home_score") is None:
+            continue
+        mg = g["home_score"] - g["away_score"]
+        tot = g["home_score"] + g["away_score"]
+        if mg != 0:
+            out.append(("win", s["home_win"], float(mg > 0)))
+        if m.get("home_spread") is not None and mg + m["home_spread"] != 0:
+            out.append(("cover", _cond(s.get("home_cover"), s.get("away_cover")), float(mg + m["home_spread"] > 0)))
+        if m.get("total") is not None and tot != m["total"]:
+            out.append(("over", _cond(s.get("over"), s.get("under")), float(tot > m["total"])))
+    return out
+
+
+def apply_game_cal(s, cal):
+    """Correct a sim summary in place (pushes stay as simulated; uncorrected numbers kept under 'raw')."""
+    if not s or not cal or "raw" in s:
+        return
+    s["raw"] = {k: s.get(k) for k in ("home_win", "away_win", "home_cover", "away_cover", "over", "under")}
+    if "win" in cal:
+        s["home_win"] = gamecal.apply(cal, "win", s["home_win"])
+        s["away_win"] = 1 - s["home_win"]
+    for mk, a, b in (("cover", "home_cover", "away_cover"), ("over", "over", "under")):
+        pc = _cond(s.get(a), s.get(b))
+        if mk in cal and pc is not None:
+            rest = s[a] + s[b]
+            q = gamecal.apply(cal, mk, pc)
+            s[a], s[b] = q * rest, (1 - q) * rest
+    s["cal"] = sorted(cal)
+
+
 def _kickoff(g):
     try:
         t = dt.datetime.fromisoformat(f"{g['gameday']}T{g.get('gametime') or '13:00'}")
@@ -217,6 +257,7 @@ def main():
     cpairs: list = []
     past, locked_past = [], []
     locker = Locker("nfl", "")
+    gwf = gamecal.WalkForward(lam=4, min_test=60)
     now = locked_now()
     for w in weeks["weeks"]:
         wk = w["week"]
@@ -224,6 +265,11 @@ def main():
         props = svc.props(wk)
         props["rough_shape"] = odds.shape_tables(shape_pairs, wk)
         props["sim_cal"] = odds.fit_calibration(cpairs)
+        # game bets: correction learned from earlier weeks, only where it has been helping
+        gp = game_pairs(games)
+        gcal = gwf.current()
+        for g in games:
+            apply_game_cal(g.get("sim"), gcal)
         locker.update(str(wk), games, props, _kickoff, now)
         gr = locker.graded(str(wk), games, props)
         if gr:
@@ -235,10 +281,15 @@ def main():
             past.append((games, props))
         write(data / f"w{wk}" / "rankings.json", svc.team_rankings(wk))
         for g in games:
-            write(data / "game" / f"{g['game_id']}.json", svc.game_detail(g["game_id"]))
+            det = svc.game_detail(g["game_id"])
+            apply_game_cal(det.get("sim"), gcal)
+            write(data / "game" / f"{g['game_id']}.json", det)
+        gwf.add(gp)
         log.info("week %s done (%d games)", wk, len(games))
 
-    write(data / "track.json", track_record(past))
+    tr = track_record(past)
+    tr["game_cal"] = {"tested": gwf.summary(), "used": gwf.current()}
+    write(data / "track.json", tr)
     locker.save(data / "locked", write)
     write(data / "track_locked.json", track_record(locked_past) if locked_past else {"weeks": 0})
 

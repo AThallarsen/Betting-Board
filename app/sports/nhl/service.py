@@ -709,3 +709,55 @@ def _sim_prob(d, t):
     if k <= 0:
         return 1.0
     return d["ge"][k - 1] if k - 1 < len(d["ge"]) else 0.0
+
+
+# ------------------------------------------------------------ game-bet correction
+def game_pairs(games) -> list:
+    """(market, raw sim p, result) for finished games, for the walk-forward correction."""
+    out = []
+    for g in games:
+        s = g.get("sim")
+        if not s or g.get("home_score") is None:
+            continue
+        h, a = g["home_score"], g["away_score"]
+        mg, tot = h - a, h + a
+        out.append(("win", s["home_win"], float(mg > 0)))
+        out.append(("cover", s["home_cover"], float(mg + s["spread"] > 0)))
+        for k, p in s.get("totals", {}).items():
+            out.append(("total", p, float(tot > float(k))))
+        for side, sc in (("home", h), ("away", a)):
+            for k, p in s.get(f"{side}_team_total", {}).items():
+                out.append(("team_total", p, float(sc > float(k))))
+        out.append(("reg_tie", s["reg_tie"], float(g.get("outcome") != "REG")))
+    return out
+
+
+def apply_game_cal(s: dict, cal: dict):
+    """Correct a sim summary in place (keeps the uncorrected numbers under 'raw')."""
+    if not s or not cal or "raw" in s:
+        return
+    from app import gamecal as gc
+    keys = ("home_win", "away_win", "home_cover", "away_cover", "over", "under", "reg_home", "reg_away", "reg_tie")
+    s["raw"] = {k: s.get(k) for k in keys}
+    if "win" in cal:
+        s["home_win"] = gc.apply(cal, "win", s["home_win"])
+        s["away_win"] = 1 - s["home_win"]
+        for sc in (s.get("goalies") or {}).get("scenarios", []):
+            sc["home_win"] = gc.apply(cal, "win", sc["home_win"])
+    if "cover" in cal:
+        s["home_cover"] = gc.apply(cal, "cover", s["home_cover"])
+        s["away_cover"] = 1 - s["home_cover"]
+    if "total" in cal:
+        s["over"] = gc.apply(cal, "total", s["over"])  # NHL total lines are x.5: no pushes
+        s["under"] = 1 - s["over"]
+        s["totals"] = {k: gc.apply(cal, "total", p) for k, p in s.get("totals", {}).items()}
+    if "team_total" in cal:
+        for side in ("home", "away"):
+            s[f"{side}_team_total"] = {k: gc.apply(cal, "team_total", p) for k, p in s.get(f"{side}_team_total", {}).items()}
+    if "reg_tie" in cal:
+        t = gc.apply(cal, "reg_tie", s["reg_tie"])
+        rest = s["reg_home"] + s["reg_away"]
+        if rest > 0:
+            s["reg_home"], s["reg_away"] = (1 - t) * s["reg_home"] / rest, (1 - t) * s["reg_away"] / rest
+        s["reg_tie"] = t
+    s["cal"] = sorted(cal)

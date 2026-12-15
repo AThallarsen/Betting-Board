@@ -866,6 +866,12 @@ async function renderSettings() {
       ${T.games && T.games.n ? `<div style="margin-top:10px">Games (${T.games.n}): sim picks against the spread when it disagrees with Vegas by 2+ pts went <b>${T.games.ats}</b>; totals when 3+ pts apart <b>${T.games.ou}</b>. Straight-up winner right <b>${pct(T.games.su, 1)}</b> (Vegas favorite: ${pct(T.games.su_vegas, 1)}).</div>` : ""}
       <div class="note">Every past week only used games before that week: the sim, its calibration and the rough estimate's player-spread tables. Auto lines (last-10 average rounded to .5), so it's a fair but not perfect stand-in for real book lines.</div>`;
   }
+    if (T && T.game_cal && Object.keys(T.game_cal.tested || {}).length) {
+      const LAB = { win: "Win %", cover: "Spread / puck line", over: "Total (over/under)", total: "Totals (all lines)", team_total: "Team totals", reg_tie: "Goes to OT (3-way)" };
+      track += `<h3 style="margin-top:14px">Game-bet correction</h3><table class="data"><tr><th>Market</th><th>Bets tested</th><th>Raw sim</th><th>Corrected</th><th>In use</th></tr>
+        ${Object.entries(T.game_cal.tested).map(([m, v]) => `<tr><td>${LAB[m] || m}</td><td class="num">${v.n}</td><td class="num">${v.ll_raw}</td><td class="num">${v.ll_cal}</td><td>${T.game_cal.used[m] ? "<b>yes</b>" : "no"}</td></tr>`).join("")}</table>
+        <div class="note">Log loss on bets the correction had not seen (lower = better). A correction learned from earlier results is switched on only for markets where it has been beating the raw sim.</div>`;
+    }
     return track;
   };
   let TL = null;

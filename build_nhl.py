@@ -15,9 +15,10 @@ import time
 from multiprocessing import Pool
 from pathlib import Path
 
+from app import gamecal
 from app.locked import Locker, now as locked_now
 from app.sports.nhl import data, odds
-from app.sports.nhl.service import NHLService, cal_pairs
+from app.sports.nhl.service import NHLService, apply_game_cal, cal_pairs, game_pairs
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("build_nhl")
@@ -98,9 +99,18 @@ def main():
     now = locked_now()
     start_of = lambda g: dt.datetime.fromisoformat(g["start"].replace("Z", "+00:00")) if g.get("start") else None
     cpairs, past, locked_past = [], [], []
+    gwf = gamecal.WalkForward(lam=10)
     for d, (games, props, details, ranks) in zip(days, results):
         wk = d["week"]
         props["sim_cal"] = odds.fit_calibration(cpairs)  # only earlier days
+        # game bets: correction learned from earlier days, only where it has been helping
+        gp = game_pairs(games)
+        gcal = gwf.current()
+        for g in games:
+            apply_game_cal(g.get("sim"), gcal)
+            if str(g["game_id"]) in details:
+                apply_game_cal(details[str(g["game_id"])].get("sim"), gcal)
+        gwf.add(gp)
         locker.update(wk, games, props, start_of, now)
         gr = locker.graded(wk, games, props)
         if gr:
@@ -116,7 +126,9 @@ def main():
 
     write(out / "weeks.json", {"weeks": [{"week": d["week"], "label": d["label"]} for d in days], "current": current,
                                "built_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())})
-    write(out / "track.json", svc.track_record(past))
+    tr = svc.track_record(past)
+    tr["game_cal"] = {"tested": gwf.summary(), "used": gwf.current()}
+    write(out / "track.json", tr)
     locker.save(out / "locked", write)
     write(out / "track_locked.json", svc.track_record(locked_past) if locked_past else {"weeks": 0})
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file()) / 1e6

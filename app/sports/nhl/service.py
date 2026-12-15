@@ -172,6 +172,7 @@ class NHLService:
         gk_cur = self.cur["goalies"]
         dvp = self._dvp(date)
         zones = self._zones(date)
+        sit = self._sit(date)
         for g in day["games"]:
             home, away = g["home"], g["away"]
             if home not in inp.teams or away not in inp.teams:
@@ -198,7 +199,7 @@ class NHLService:
             det["head_to_head"] = self._h2h(home, away, date)
             det["rest"] = {t: self._rest(t, date) for t in (away, home)}
             details[rec["game_id"]] = det
-            players += self._players(res, inp, g, date, sk_cur, gk_cur, dvp, zones, ts, summ)
+            players += self._players(res, inp, g, date, sk_cur, gk_cur, dvp, zones, ts, summ, sit)
         props = {"week": date, "prop_types": PROP_TYPES, "sim_n": n,
                  "games": [{"game_id": r["game_id"], "label": f"{r['away']} @ {r['home']}"} for r in games_out],
                  "players": players,
@@ -408,6 +409,97 @@ class NHLService:
         allowed = sh.groupby(["opp", "zone"]).size().unstack(fill_value=0).div(gp, axis=0)
         return {"allowed": allowed, "lg": allowed.mean(), "shots": sh}
 
+    def _sit(self, date):
+        """Situational matchup inputs (all from games before `date`): what each team allows at even strength
+        and on the penalty kill, each skater's even-strength / power-play split of points and assists, and
+        for goalies: save % by shot zone and each team's shots on goal for / against by zone."""
+        d = pd.Timestamp(date)
+        sh = self.cur["shots"][self.cur["shots"]["date"] < d]
+        g = self.cur["games"][self.cur["games"]["date"] < d]
+        if sh.empty or g.empty:
+            return {}
+        gp = pd.concat([g["home"], g["away"]]).value_counts()
+        ne = sh[~sh["empty_net"]].assign(st=lambda x: x["state"].replace({"SH": "EV"}))
+        xga = ne.groupby(["opp", "st"])["xg"].sum().unstack(fill_value=0).reindex(columns=["EV", "PP"], fill_value=0).div(gp, axis=0).dropna()
+        ga = ne[ne["goal"]].groupby(["opp", "st"]).size().unstack(fill_value=0).reindex(columns=["EV", "PP"], fill_value=0).div(gp, axis=0).dropna()
+        allowed = 0.5 * xga / xga.mean() + 0.5 * ga.reindex(xga.index).fillna(0) / ga.mean()
+        # skater point / assist splits by state (scoring team's state; SH folded into EV)
+        gl = sh[sh["goal"]].assign(st=lambda x: np.where(x["state"] == "PP", "PP", "EV"))
+        a = pd.concat([gl[["a1", "st"]].rename(columns={"a1": "pid"}), gl[["a2", "st"]].rename(columns={"a2": "pid"})]).dropna()
+        p_ = pd.concat([gl[["shooter", "st"]].rename(columns={"shooter": "pid"}), a])
+        split = {k: v.groupby(["pid", "st"]).size().unstack(fill_value=0).reindex(columns=["EV", "PP"], fill_value=0)
+                 for k, v in (("points", p_), ("assists", a))}
+        pos = self.cur["skaters"].drop_duplicates("player_id").set_index("player_id")["pos"]
+        prior = {}
+        for k, v in split.items():
+            vv = v.join(pos.rename("pos"), how="inner")
+            prior[k] = (vv.groupby("pos")["PP"].sum() / vv.groupby("pos")[["EV", "PP"]].sum().sum(axis=1)).to_dict()
+        # goalies: save % by zone over both seasons (shrunk to league), shots on goal by zone per game
+        zf = lambda x: np.where(x["dist"] < 20, "slot", np.where(x["dist"] < 40, "mid", "outside"))
+        allsh = self.T["shots"]
+        allsh = allsh[(allsh["date"] < d) & allsh["sog"] & ~allsh["empty_net"] & allsh["goalie"].notna()]
+        allsh = allsh.assign(zone=zf(allsh))
+        gz = allsh.groupby(["goalie", "zone"]).agg(n=("goal", "size"), ga=("goal", "sum")).unstack(fill_value=0)
+        lg_sv = 1 - allsh.groupby("zone")["goal"].mean()
+        K = 150
+        sv = {}
+        for z in ("slot", "mid", "outside"):
+            n_, ga_ = gz[("n", z)] if ("n", z) in gz else 0, gz[("ga", z)] if ("ga", z) in gz else 0
+            sv[z] = (n_ - ga_ + K * lg_sv[z]) / (n_ + K)
+        sv = pd.DataFrame(sv)
+        cs = ne[ne["sog"]].assign(zone=zf)
+        sog_for = cs.groupby(["team", "zone"]).size().unstack(fill_value=0).div(gp, axis=0).dropna()
+        sog_ag = cs.groupby(["opp", "zone"]).size().unstack(fill_value=0).div(gp, axis=0).dropna()
+        return {"xga": xga, "ga": ga, "allowed": allowed, "split": split, "prior": prior,
+                "sv": sv, "lg_sv": lg_sv, "sog_for": sog_for, "sog_ag": sog_ag}
+
+    def _sit_style(self, pid, pos, team, opp, key, sit):
+        """'Vs style' for points / assists (even-strength vs power-play mix) and goalie saves (zone mix)."""
+        if not sit:
+            return None
+        if key in ("points", "assists"):
+            al = sit["allowed"]
+            if opp not in al.index:
+                return None
+            sp = sit["split"][key]
+            ev, pp = (sp.loc[pid, "EV"], sp.loc[pid, "PP"]) if pid in sp.index else (0, 0)
+            k = 4
+            pp_sh = (pp + k * sit["prior"][key].get(pos, 0.25)) / (ev + pp + k)
+            share = pd.Series({"EV": 1 - pp_sh, "PP": pp_sh})
+            rel = al[["EV", "PP"]] @ share.values
+            rk = rel.rank(method="min")
+            label = "Power-play producer" if pp_sh >= 0.4 else "Even-strength producer" if pp_sh <= 0.2 else "Balanced producer"
+            src = sit["xga"]
+            lab_s = {"EV": "Even strength", "PP": "Power play"}
+            return {"rank": int(rk[opp]), "n_teams": len(rel), "label": label, "kind": "situation",
+                    "metric": "expected + actual goals allowed per game at even strength and on the penalty kill",
+                    "value": round(float(rel[opp]), 2), "lg": 1.0, "share_txt": f"of his {'assists' if key == 'assists' else 'points'}",
+                    "rate_txt": "xG allowed / game",
+                    "zones": [{"label": lab_s[s], "share": float(share[s]), "def_rate": float(src.loc[opp, s]), "lg_rate": float(src[s].mean()),
+                               "rank": int(al[s].rank(method="min")[opp])} for s in ("EV", "PP")]}
+        if key == "saves":
+            sf, sa, sv = sit["sog_for"], sit["sog_ag"], sit["sv"]
+            if opp not in sf.index or team not in sa.index:
+                return None
+            Z = ["slot", "mid", "outside"]
+            gsv = sv.loc[pid, Z] if pid in sv.index else sit["lg_sv"][Z]
+            lgf = sf[Z].mean()
+            own = sa.loc[team, Z] / sa[Z].mean()                   # his team's defense, by zone
+            exp = (sf[Z] * own.values) @ gsv.values                 # expected saves vs each opponent
+            base = float((lgf * own) @ gsv.values)
+            rk = exp.rank(method="min")
+            top = (sf.loc[opp, Z] / lgf).idxmax()
+            label = {"slot": "Net-front shooting team", "mid": "Mid-range shooting team", "outside": "Volume / point-shooting team"}[top]
+            lab_z = {"slot": "Slot (<20 ft)", "mid": "Mid-range (20–40 ft)", "outside": "Outside (40+ ft)"}
+            tot = float(sf.loc[opp, Z].sum())
+            return {"rank": int(rk[opp]), "n_teams": len(exp), "label": label, "kind": "goalie",
+                    "metric": "expected saves from the opponent's shots on goal by zone, his team's defense and his save % by zone",
+                    "value": round(float(exp[opp] / base), 2), "lg": 1.0, "exp_saves": round(float(exp[opp]), 1),
+                    "share_txt": f"of {opp}'s shots on goal", "rate_txt": "shots on goal / game",
+                    "zones": [{"label": lab_z[z], "share": float(sf.loc[opp, z] / tot), "def_rate": float(sf.loc[opp, z]),
+                               "lg_rate": float(lgf[z]), "rank": int(sf[z].rank(method="min")[opp]), "sv": round(float(gsv[z]), 3)} for z in Z]}
+        return None
+
     def _style(self, pid, opp, key, zones, date):
         if not zones or key not in ("sog", "goals"):
             return None
@@ -429,7 +521,7 @@ class NHLService:
                 "zones": [{"label": lab_z[zz], "share": float(share[zz]), "def_rate": float(al.loc[opp, zz]), "lg_rate": float(lg[zz]),
                            "rank": int(al[zz].rank(method="min")[opp])} for zz in ("slot", "mid", "outside")]}
 
-    def _players(self, res, inp, g, date, sk_cur, gk_cur, dvp, zones, ts, summ):
+    def _players(self, res, inp, g, date, sk_cur, gk_cur, dvp, zones, ts, summ, sit=None):
         out = []
         d = pd.Timestamp(date)
         hist_sk = sk_cur[sk_cur["date"] < d]
@@ -449,7 +541,8 @@ class NHLService:
                 for k, arr in arrs.items():
                     props[k] = {"log": [[r["date"].strftime("%-m/%-d"), r["opp"], int(r[k])] for _, r in h.tail(40).iterrows()],
                                 "actual": int(act.loc[pid, k]) if played else None,
-                                "dvp": dvp.get((opp, x["pos"], k)), "style": self._style(pid, opp, k, zones, date)}
+                                "dvp": dvp.get((opp, x["pos"], k)), "style": (self._style(pid, opp, k, zones, date) if k in ("sog", "goals")
+                                          else self._sit_style(pid, x["pos"], team, opp, k, sit))}
                     sim[k] = _encode(arr)
                 out.append({"id": int(pid), "name": x["name"], "pos": x["pos"], "team": team, "opp": opp, "home": home,
                             "game_id": str(g["game_id"]), "games": len(h),
@@ -476,7 +569,8 @@ class NHLService:
                             "goalie_sv": round(float(h["saves"].sum() / max(h["shots_against"].sum(), 1)), 3),
                             "props": {"saves": {"log": [[r["date"].strftime("%-m/%-d"), r["opp"], int(r["saves"])] for _, r in h.tail(40).iterrows()],
                                                 "actual": int(act_g["saves"].iloc[0]) if started else None,
-                                                "dvp": dvp.get((opp, "G", "saves")), "style": None}},
+                                                "dvp": dvp.get((opp, "G", "saves")),
+                                                "style": self._sit_style(gid, "G", team, opp, "saves", sit)}},
                             "sim": {"saves": _encode(saves_all[m])}})
         return out
 

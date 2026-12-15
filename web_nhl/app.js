@@ -635,7 +635,7 @@ function propTable(rows, P, sortable = true) {
     ${th("sim", "Sim", "Share of simulated games where he clears the line, with those as fair odds, and his average in the sims")}${th("edge", "Edge", "Calibrated sim probability minus the reference (Settings: rough estimate or -110)")}${th("r5", "L5")}${th("r10", "L10")}${th("rs", "Season")}
     ${th("avg5", "Avg L5 / Szn", "sorted by L5 average minus the line")}${th("streak", "Streak")}
     ${th("dvp", "Opp vs Pos", "Opponent rank vs this position (F/D) for this stat; goalies: opponent's shots per game. 32 = most = best for overs")}
-    ${th("style", "Opp vs Zones", "Opponent rank allowing attempts from the zones this player shoots from. 32 = most favorable")}
+    ${th("style", "Opp vs Style", "Shots/goals: opponent vs the zones he shoots from. Points/assists: opponent at even strength vs on the penalty kill, weighted by how he scores. Saves: opponent shots by zone vs his save % by zone. 32 = most favorable")}
     ${th("snap", "TOI L3", "Average ice time (minutes) over his last 3 games; PP = power-play minutes")}${th("implied", "Team goals (sim)")}${th("score", "Edge score", "Blend of hit rates (L10 35%, L5 20%, season 20%), DvP 15%, style 10%")}
     ${hasResults ? "<th>Result</th>" : ""}</tr>
     ${rows.map((r, i) => {
@@ -704,9 +704,17 @@ function renderDetail(el, r, P) {
        ${pf.xg_att != null ? `<div><b>Shooting:</b> ${pf.xg_pg} xG per game · ${pf.xg_att} xG per attempt · shooting % ${pct(pf.sh_pct, 1)}</div>` : ""}`;
   const zones = sty ? `<div class="zone-grid" style="margin-top:8px">${sty.zones.map((z) => `
       <div class="zone"><div class="muted">${esc(z.label)}</div><div class="z-share">${pct(z.share)}</div>
-      <div class="muted">of his attempts</div>
-      <div style="margin-top:4px">${r.p.opp} allows <b>${z.def_rate.toFixed(2)}</b> <span class="muted">(lg ${z.lg_rate.toFixed(2)})</span></div>
+      <div class="muted">${esc(sty.share_txt || "of his attempts")}</div>
+      <div style="margin-top:4px">${r.p.opp} ${sty.kind === "goalie" ? "takes" : "allows"} <b>${z.def_rate.toFixed(2)}</b> <span class="muted">(lg ${z.lg_rate.toFixed(2)})</span></div>
+      ${sty.rate_txt ? `<div class="muted tiny">${esc(sty.rate_txt)}</div>` : ""}
+      ${z.sv != null ? `<div class="tiny">his sv% here <b>${z.sv.toFixed(3)}</b></div>` : ""}
       <div>${rankHtml(z.rank, sty.n_teams, false)}</div></div>`).join("")}</div>` : "";
+  const styHead = !sty ? "Opponent vs his style" : sty.kind === "situation" ? "Opponent vs how he scores" : sty.kind === "goalie" ? "Opponent's shots vs this goalie" : "Opponent vs his shot zones";
+  const styIntro = !sty ? "" : sty.kind === "situation"
+    ? `${r.p.opp} vs an <b>${esc(sty.label).toLowerCase()}</b>: goals allowed at even strength and on the penalty kill (expected + actual, which also counts how often they're short-handed), weighted by where his ${lab.toLowerCase()} come from: <b>${sty.value}</b> vs league ${sty.lg}.`
+    : sty.kind === "goalie"
+    ? `${r.p.opp} is a <b>${esc(sty.label).toLowerCase()}</b>. Expected saves from their shots on goal by zone, his team's defense and his save % by zone: <b>${sty.exp_saves}</b> (${sty.value}× an average opponent).`
+    : `${r.p.opp} vs a <b>${esc(sty.label)}</b>, measured by ${esc(sty.metric)}, weighted by this player's usage mix: <b>${sty.value}</b> vs league ${sty.lg}. Per zone:`;
   el.innerHTML = `<div class="detail-grid">
     <div><h3 style="margin:4px 0 8px">${esc(r.p.name)} — ${lab} game log</h3><div class="chart"></div>
       <div class="note">Green = hit the line (${r.line}). This season's games.</div>
@@ -716,9 +724,9 @@ function renderDetail(el, r, P) {
       <table class="data"><tr><th>Threshold</th><th>Est. odds</th><th>Sim</th><th>L5</th><th>L10</th><th>Season</th></tr>${ladRows}</table></div>
   </div>
   <div class="detail-grid">
-    <div><h3 style="margin:8px 0">Opponent vs his shot zones ${sty ? rankHtml(sty.rank, sty.n_teams, false) : ""}</h3>
-      ${sty ? `<div class="muted tiny">${r.p.opp} vs a <b>${esc(sty.label)}</b>, measured by ${esc(sty.metric)}, weighted by this player's usage mix: <b>${sty.value}</b> vs league ${sty.lg}. Per zone:</div>${zones}`
-        : `<div class="muted">${["sog", "goals"].includes(r.key) ? "Not enough shots yet to profile this player." : "Zone matchup applies to shots and goals."}</div>`}</div>
+    <div><h3 style="margin:8px 0">${styHead} ${sty ? rankHtml(sty.rank, sty.n_teams, false) : ""}</h3>
+      ${sty ? `<div class="muted tiny">${styIntro}</div>${zones}`
+        : `<div class="muted">${["sog", "goals"].includes(r.key) ? "Not enough shots yet to profile this player." : "No matchup data yet."}</div>`}</div>
     <div><h3 style="margin:8px 0">${r.p.pos === "G" ? "Opponent shot volume" : "Opponent vs position"} ${dv ? rankHtml(dv.rank, dv.n || 32, false) : ""}</h3>
       ${dv ? (r.p.pos === "G" ? `<div>${r.p.opp} takes <b>${dv.val}</b> shots on goal per game (league avg ${dv.lg}).</div>` : `<div>${r.p.opp} allows <b>${dv.val}</b> ${lab.toLowerCase()} per game to ${r.p.pos === "D" ? "defensemen" : "forwards"} (league avg ${dv.lg}).</div>`) : '<div class="muted">No data.</div>'}
       <div class="note">Ranks: 32 = allows the most (best for an over), 1 = allows the least.</div></div>
@@ -752,7 +760,7 @@ async function renderProps() {
       <label>Min hit rate %<input id="f-minHit" type="number" min="0" max="100" step="5" value="${f.minHit}"></label>
       <label>Min games played<input id="f-minGames" type="number" min="0" value="${f.minGames}"></label>
       <label>Opp vs position rank ≥<input id="f-dvpMin" type="number" min="0" max="32" value="${f.dvpMin}"></label>
-      <label>Opp vs shot zones rank ≥<input id="f-styleMin" type="number" min="0" max="32" value="${f.styleMin}"></label>
+      <label>Opp vs style rank ≥<input id="f-styleMin" type="number" min="0" max="32" value="${f.styleMin}"></label>
       <label>Min TOI L3 (minutes)<input id="f-minSnap" type="number" min="0" max="30" step="1" value="${f.minSnap}"></label>
       <label>Min team goals (sim)<input id="f-minImplied" type="number" step="0.25" value="${esc(f.minImplied)}"></label>
       <label>Est. odds from (most favored)<select id="f-oddsMin">${opt("", "Any", f.oddsMin)}${["-1000", "-500", "-400", "-300", "-250", "-200", "-175", "-150", "-130", "-120", "-110", "+100"].map((o) => opt(o, o, f.oddsMin)).join("")}</select></label>

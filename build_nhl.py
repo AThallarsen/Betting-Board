@@ -1,0 +1,116 @@
+"""Build the NHL part of the site into ./site/nhl (independent of the NFL build:
+if this fails, the NFL site still deploys unchanged).
+
+    python build_nhl.py
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import shutil
+import time
+from multiprocessing import Pool
+from pathlib import Path
+
+from app.sports.nhl import data, odds
+from app.sports.nhl.service import NHLService, cal_pairs
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("build_nhl")
+
+ROOT = Path(__file__).parent
+OUT = ROOT / "site" / "nhl"
+SVC: NHLService | None = None
+
+
+def _clean(o):
+    if isinstance(o, float):
+        if math.isnan(o) or math.isinf(o):
+            return None
+        return round(o, 4)
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if hasattr(o, "item"):
+        return _clean(o.item())
+    return o
+
+
+def write(path: Path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_clean(payload), separators=(",", ":"), allow_nan=False))
+
+
+def _day(args):
+    day, n = args
+    t = time.time()
+    out = SVC.build_day(day, n)
+    log.info("NHL %s: %d games, %d players (%.0fs)", day["week"], len(out[0]), len(out[1]["players"]), time.time() - t)
+    return out
+
+
+def _archive(svc: NHLService) -> dict:
+    """Keep each game's last pregame line (the API only serves today's), so the
+    track record can compare the sim with the market over time."""
+    path = data.CACHE / "odds_archive.json"
+    arch = json.loads(path.read_text()) if path.exists() else {}
+    for g in svc.sched:
+        if g["state"] in ("FUT", "PRE") and g["game_id"] in svc.odds_now:
+            arch[str(g["game_id"])] = svc.odds_now[g["game_id"]]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(arch))
+    return arch
+
+
+def main():
+    global SVC
+    t0 = time.time()
+    svc = SVC = NHLService()
+    svc.load()
+    svc.archived_odds = _archive(svc)
+
+    if OUT.exists():
+        shutil.rmtree(OUT)
+    shutil.copytree(ROOT / "web_nhl", OUT)
+    ver = time.strftime("%Y%m%d%H%M", time.gmtime())
+    idx = OUT / "index.html"
+    html = idx.read_text()
+    for f in ("styles.css", "charts.js", "app.js"):
+        html = html.replace(f'"{f}"', f'"{f}?v={ver}"')
+    idx.write_text(html)
+    out = OUT / "data"
+
+    days = svc.days()
+    if os.environ.get("NHL_MAX_DAYS"):  # quick local test builds
+        days = days[-int(os.environ["NHL_MAX_DAYS"]):]
+    current = svc.current_day(days)
+    today = svc.today.isoformat()
+    jobs = [(d, 4000 if d["week"] >= today else int(os.environ.get("NHL_PAST_SIMS", 1000))) for d in days]
+    with Pool(int(os.environ.get("NHL_WORKERS", 4))) as pool:
+        results = pool.map(_day, jobs, chunksize=1)
+
+    cpairs, past = [], []
+    for d, (games, props, details, ranks) in zip(days, results):
+        wk = d["week"]
+        props["sim_cal"] = odds.fit_calibration(cpairs)  # only earlier days
+        write(out / f"w{wk}" / "games.json", games)
+        write(out / f"w{wk}" / "props.json", props)
+        write(out / f"w{wk}" / "rankings.json", ranks)
+        for gid, det in details.items():
+            write(out / "game" / f"{gid}.json", det)
+        if any(g["home_score"] is not None for g in games):
+            cpairs += cal_pairs(props)
+            past.append((games, props))
+
+    write(out / "weeks.json", {"weeks": [{"week": d["week"], "label": d["label"]} for d in days], "current": current,
+                               "built_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())})
+    write(out / "track.json", svc.track_record(past))
+    size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file()) / 1e6
+    log.info("NHL built %s in %.0fs, %.1f MB", OUT, time.time() - t0, size)
+
+
+if __name__ == "__main__":
+    main()

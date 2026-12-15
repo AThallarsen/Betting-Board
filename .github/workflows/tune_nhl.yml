@@ -1,0 +1,48 @@
+# Re-tunes the NHL simulator weekly against the latest ACTUAL results
+# (train on earlier days, check on the last ~3 weeks). New settings are saved
+# only if they beat the current ones on those held-out days. Independent of the
+# NFL tuner.
+name: Tune NHL simulator
+
+on:
+  schedule:
+    - cron: "41 9 * * 3"   # Wednesdays
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tune-nhl
+  cancel-in-progress: false
+
+jobs:
+  tune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/cache@v4
+        with:
+          path: .nhl_cache
+          key: nhl-tune-${{ github.run_id }}
+          restore-keys: |
+            nhl-tune-
+            nhl-cache-
+      - run: python tune_nhl.py auto
+      - name: Commit new parameters (if any)
+        run: |
+          if [ -z "$(git status --porcelain app/sports/nhl/sim_params.json)" ]; then
+            echo "No parameter change."
+          else
+            git config user.name "Edge Board"
+            git config user.email "edgeboard@users.noreply.github.com"
+            git add app/sports/nhl/sim_params.json
+            git commit -m "Re-tune NHL simulator on latest results"
+            git push
+          fi

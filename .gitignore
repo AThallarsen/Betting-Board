@@ -7,3 +7,4 @@ data_cache/
 .DS_Store
 site/
 *.zip
+.nhl_cache/

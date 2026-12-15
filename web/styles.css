@@ -51,6 +51,7 @@ header {
 }
 .tab.active { color: var(--text-primary); background: var(--surface-3); border-color: var(--border); }
 .tab[disabled] { opacity: 0.4; cursor: not-allowed; }
+a.tab { text-decoration: none; display: inline-block; }
 .spacer { flex: 1; }
 
 main { padding: 20px; max-width: 1500px; margin: 0 auto; }
@@ -172,7 +173,7 @@ header { padding-top: max(10px, env(safe-area-inset-top)); }
 @media (max-width: 760px) {
   header { gap: 8px 10px; padding-left: 10px; padding-right: 10px; }
   .brand { font-size: 16px; }
-  .sport-tabs { display: none; }
+  .sport-tabs .tab { padding: 5px 10px; }
   .main-tabs { order: 3; width: 100%; }
   .main-tabs .tab { flex: 1; }
   main { padding: 10px 10px calc(20px + env(safe-area-inset-bottom)); }

@@ -190,9 +190,10 @@ $week.addEventListener("change", () => {
 });
 
 async function init() {
-  const sports = [{ key: "nfl", label: "NFL", enabled: true }, { key: "nba", label: "NBA", enabled: false }, { key: "mlb", label: "MLB", enabled: false }];
-  document.getElementById("sportTabs").innerHTML = sports.map((s) =>
-    `<button class="tab ${s.key === S.sport ? "active" : ""}" ${s.enabled ? "" : "disabled title='Coming soon'"}>${s.label}</button>`).join("");
+  const sports = [{ key: "nfl", label: "NFL", enabled: true }, { key: "nhl", label: "NHL", enabled: true, href: "nhl/" }];
+  document.getElementById("sportTabs").innerHTML = sports.map((s) => s.href
+    ? `<a class="tab" href="${s.href}">${s.label}</a>`
+    : `<button class="tab ${s.key === S.sport ? "active" : ""}" ${s.enabled ? "" : "disabled title='Coming soon'"}>${s.label}</button>`).join("");
   S.weeks = await api("data/weeks.json");
   S.week = S.weeks.current;
   readHash();

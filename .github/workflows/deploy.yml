@@ -6,6 +6,8 @@ on:
     branches: [main]
   schedule:
     - cron: "17 */6 * * *"   # every 6 hours
+    - cron: "47 16 * * *"    # ~11:47 am ET: after NFL inactives for 1 pm games
+    - cron: "47 22 * * *"    # ~5:47 pm ET: last lineups/goalies before most NHL puck drops
   workflow_dispatch:         # "Run workflow" button in the Actions tab
 
 permissions:

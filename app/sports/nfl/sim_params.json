@@ -20,7 +20,10 @@
   "rz_w": 0.0,
   "backup_cpoe": 0.13,
   "backup_sack": 0.15,
-  "backup_int": 0.2
+  "backup_int": 0.2,
+  "bye_k": 0.01,
+  "short_k": 0.01,
+  "rest_k": 0.01
  },
  "train_weeks": [
   5,
@@ -80,5 +83,6 @@
   "prop_logloss": 0.578,
   "prop_rel_mae": 0.6452,
   "objective": 2.553
- }
+ },
+ "additions_2026_12_15": "Walk-forward weeks 3-14 (800 sims): rest/bye/short-week terms (0.01 each) objective 2.4733->2.4687, win log loss .6489->.6462, margin MAE 9.74->9.70, totals unchanged, prop brier .2037->.2033. Travel (west team, early kickoff) made things worse: off. Weather: 2026 schedule has wind/temp only for weeks 1-4 and no game reached 15 mph, so untestable: cold off, wind unchanged."
 }

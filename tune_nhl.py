@@ -24,7 +24,7 @@ GRID = {  # multiplicative steps tried around the current value
     "s_pen": (0.5, 2), "s_g": (0.5, 2), "hl_player": (0.6, 1.6), "hl_usage": (0.6, 1.6), "s_rate": (0.5, 2),
     "s_q": (0.5, 2), "s_fin": (0.5, 2), "s_sog": (0.5, 2), "s_ast": (0.5, 2), "hfa": (0.985, 1.015),
     "score_eff": (0.5, 1.6), "k_pace": (0.5, 2), "k_use": (0.6, 1.6), "goal_k": (0.97, 1.03),
-    "b2b": (0.98, 1.02),
+    "b2b": (0.98, 1.02), "b2b_def": (0.98, 1.02), "rest_k": (0.5, 1.6), "arena_k": (0.5, 1.5), "onag_k": (0.5, 1.5),
 }
 N = 400
 _T = _W = None

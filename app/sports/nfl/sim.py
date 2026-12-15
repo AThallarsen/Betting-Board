@@ -105,7 +105,33 @@ DEFAULT_PARAMS = {
     "tail_k": 0.0,
     "rz_w": 0.0,           # weight of team red-zone TD efficiency (offense and defense) inside the 20         # stretch of gains beyond 15 yards (big-play rate)         # how much defenses' target mix by position shifts targets
     "backup_cpoe": 0.13, "backup_sack": 0.15, "backup_int": 0.2,
+    # game context (neutral values = off; each kept only if it tested better on actual results)
+    "wind_k": 1.0,         # scale of the wind penalty on passing / kicking (15+ mph)
+    "cold_k": 0.0,         # passing penalty per (40F - temp) / 30 outdoors
+    "bye_k": 0.0,          # efficiency bump for a team coming off a bye (10+ days rest)
+    "short_k": 0.0,        # efficiency drop on a short week (5 or fewer days rest)
+    "rest_k": 0.0,         # efficiency per week of rest edge over the opponent
+    "travel_k": 0.0,       # efficiency drop for a West-coast team in an early Eastern game
 }
+
+# team time zones (hours vs Eastern) for travel
+NFL_TZ = {t: 0 for t in ("ATL", "BAL", "BUF", "CAR", "CIN", "CLE", "DET", "IND", "JAX", "MIA", "NE", "NYG", "NYJ", "PHI", "PIT", "TB", "WAS")}
+NFL_TZ.update({t: -1 for t in ("CHI", "DAL", "GB", "HOU", "KC", "MIN", "NO", "TEN")})
+NFL_TZ.update({t: -2 for t in ("ARI", "DEN")})
+NFL_TZ.update({t: -3 for t in ("LA", "LAC", "LV", "SEA", "SF")})
+
+
+def game_extra(g, side: str) -> dict:
+    """Rest, temperature and travel for one team in a schedule row (side = 'home' / 'away')."""
+    other = "away" if side == "home" else "home"
+    num = lambda v: None if v is None or (isinstance(v, float) and np.isnan(v)) else float(v)
+    outdoor = g.get("roof") not in ("dome", "closed")
+    team = g.get(f"{side}_team")
+    tt = g.get("gametime") or "13:00"
+    early = str(tt) <= "13:30"
+    west_early = side == "away" and NFL_TZ.get(team, 0) <= -2 and NFL_TZ.get(g.get("home_team"), 0) == 0 and early
+    return {"rest": num(g.get(f"{side}_rest")), "opp_rest": num(g.get(f"{other}_rest")),
+            "temp": num(g.get("temp")) if outdoor else None, "west_early": bool(west_early)}
 P = dict(DEFAULT_PARAMS)
 
 
@@ -530,7 +556,7 @@ class SimContext:
         k = (mine["rusher_player_id"] == qb).sum()
         return float((k + lg * 8) / (len(mine) + 8))
 
-    def team_side(self, team: str, opp: str, qb: str | None, inactive: set, home: bool, wind=None):
+    def team_side(self, team: str, opp: str, qb: str | None, inactive: set, home: bool, wind=None, extra=None):
         """Everything the simulator needs for one offense facing one defense."""
         L, T = self.L, self.T
         tgt, run = self.usage(team, inactive, qb)
@@ -585,7 +611,19 @@ class SimContext:
         scr_pool = np.concatenate([scr_own, L["scr_yds"]]) if len(scr_own) else L["scr_yds"]
         o, d = T.get(team, {}), T.get(opp, {})
         h = P["hfa"] if home else -P["hfa"]
-        wind_pen = 0.0 if (wind is None or pd.isna(wind) or wind < 15) else min((wind - 12) / 30, 0.4)
+        ex = extra or {}
+        rest, orest = ex.get("rest"), ex.get("opp_rest")
+        if rest is not None and orest is not None:
+            if rest >= 10:
+                h += P["bye_k"]
+            if rest <= 5:
+                h -= P["short_k"]
+            h += P["rest_k"] * float(np.clip(rest - orest, -7, 7)) / 7
+        if ex.get("west_early"):
+            h -= P["travel_k"]
+        temp = ex.get("temp")
+        cold = 0.0 if temp is None else max(0.0, (40 - temp) / 30) * P["cold_k"]
+        wind_pen = 0.0 if (wind is None or pd.isna(wind) or wind < 15) else min((wind - 12) / 30, 0.4) * P["wind_k"]
         dw = P["def_w"]
         return {
             "team": team,
@@ -602,7 +640,7 @@ class SimContext:
             "sack_logit": logit(L["sack"]) + qp["sack"] + dw * d.get("def_sack", 0) + (P["backup_sack"] if backup else 0),
             "scramble": qp["scramble"],
             "int_logit": logit(L["int"]) + qp["int"] + dw * d.get("def_int", 0) + (P["backup_int"] if backup else 0),
-            "cpoe": qp["cpoe"] + dw * d.get("def_cpoe", 0) + h - (P["backup_cpoe"] if backup else 0) - wind_pen,
+            "cpoe": qp["cpoe"] + dw * d.get("def_cpoe", 0) + h - (P["backup_cpoe"] if backup else 0) - wind_pen - cold,
             "comp_scale": (1 + dw * (d.get("def_comp_scale", 1.0) - 1)) * (1 + h) * P["gain_k"],
             "run_scale": (1 + dw * (d.get("def_run_scale", 1.0) - 1)) * (1 + h) * P["gain_k"],
             "scr_pool": scr_pool,

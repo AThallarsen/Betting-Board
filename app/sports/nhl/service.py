@@ -187,7 +187,8 @@ class NHLService:
             rec = {"game_id": str(g["game_id"]), "week": date, "start": g["start"], "home": home, "away": away,
                    "home_record": self._record(home, date), "away_record": self._record(away, date),
                    "home_score": hs, "away_score": as_, "outcome": outcome, "venue": g.get("venue"),
-                   "market": mk, "sim": {k: v for k, v in summ.items() if k not in ("players", "log", "goalies")}}
+                   "market": mk, "sim": {k: v for k, v in summ.items() if k not in ("players", "log", "goalies")},
+                   "ctx": self._ctx(home, away, date, summ)}
             games_out.append(rec)
             det = dict(rec)
             det["sim"] = summ
@@ -317,6 +318,14 @@ class NHLService:
             else:
                 l += 1
         return f"{w}-{l}-{otl}"
+
+    def _ctx(self, home, away, date, summ):
+        """Small per-game context used by the game-bet filters."""
+        gl = summ.get("goalies") or {}
+        top = lambda side: (gl.get(side) or [{}])[0]
+        return {"rest_home": self._rest(home, date), "rest_away": self._rest(away, date),
+                "g_home": top("home").get("name"), "gp_home": top("home").get("prob"),
+                "g_away": top("away").get("name"), "gp_away": top("away").get("prob")}
 
     def _rest(self, team, date):
         g = self.cur["games"]
@@ -711,24 +720,42 @@ def _sim_prob(d, t):
     return d["ge"][k - 1] if k - 1 < len(d["ge"]) else 0.0
 
 
-# ------------------------------------------------------------ game-bet correction
+# ------------------------------------------------------------ game bets + correction
+def make_bets(s: dict, cal: dict | None = None) -> list:
+    """Every game bet the sim prices, from its raw summary: moneyline, puck lines (main + alt),
+    totals (all lines), team totals. Each type's correction is used where it has been helping."""
+    from app import gamecal as gc
+    if not s:
+        return []
+    raw = s.get("raw") or s
+    out = gc.two_way("win", None, raw["home_win"], "home", "away", cal=cal)
+    out += gc.two_way("cover", s["spread"], raw["home_cover"], "home", "away", -s["spread"], cal=cal, extra={"main": 1})
+    hm = np.asarray(s.get("hist_margin") or [], float)
+    if hm.sum() > 0:
+        m = np.arange(-8, 9)
+        for line in (-2.5, -1.5, 1.5, 2.5):
+            if line == s["spread"]:
+                continue
+            p = float(hm[m + line > 0].sum() / hm.sum())
+            out += gc.two_way("alt_pl", line, p, "home", "away", -line, cal=cal)
+    for k, p in s.get("totals", {}).items():
+        out += gc.two_way("total", float(k), p, "over", "under", cal=cal, extra={"main": 1} if float(k) == s.get("total_line") else None)
+    for side in ("home", "away"):
+        for k, p in s.get(f"{side}_team_total", {}).items():
+            out += gc.two_way("team_total", float(k), p, f"{side}_o", f"{side}_u", cal=cal)
+    return out
+
+
 def game_pairs(games) -> list:
     """(market, raw sim p, result) for finished games, for the walk-forward correction."""
+    from app import gamecal as gc
     out = []
     for g in games:
         s = g.get("sim")
         if not s or g.get("home_score") is None:
             continue
-        h, a = g["home_score"], g["away_score"]
-        mg, tot = h - a, h + a
-        out.append(("win", s["home_win"], float(mg > 0)))
-        out.append(("cover", s["home_cover"], float(mg + s["spread"] > 0)))
-        for k, p in s.get("totals", {}).items():
-            out.append(("total", p, float(tot > float(k))))
-        for side, sc in (("home", h), ("away", a)):
-            for k, p in s.get(f"{side}_team_total", {}).items():
-                out.append(("team_total", p, float(sc > float(k))))
-        out.append(("reg_tie", s["reg_tie"], float(g.get("outcome") != "REG")))
+        out += gc.bet_pairs(make_bets(s), g["home_score"], g["away_score"], g.get("outcome"))
+        out.append(("reg_tie", (s.get("raw") or s)["reg_tie"], float(g.get("outcome") != "REG")))
     return out
 
 

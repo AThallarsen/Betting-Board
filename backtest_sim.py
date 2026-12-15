@@ -54,8 +54,8 @@ def evaluate(svc: NFLService, weeks, n=400, params=None, verbose=False):
             if pd.isna(g["home_score"]):
                 continue
             wind = g.get("wind") if g.get("roof") not in ("dome", "closed") else None
-            H = ctx.team_side(g["home_team"], g["away_team"], svc._starting_qb(g, "home", W), out_set, True, wind)
-            A = ctx.team_side(g["away_team"], g["home_team"], svc._starting_qb(g, "away", W), out_set, False, wind)
+            H = ctx.team_side(g["home_team"], g["away_team"], svc._starting_qb(g, "home", W), out_set, True, wind, sim.game_extra(g, "home"))
+            A = ctx.team_side(g["away_team"], g["home_team"], svc._starting_qb(g, "away", W), out_set, False, wind, sim.game_extra(g, "away"))
             res = sim.simulate_game(ctx, H, A, g["game_id"], n)
             sc = res["score"] * sim.P["pts_k"]
             m = sc[:, 0] - sc[:, 1]

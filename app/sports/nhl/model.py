@@ -51,7 +51,21 @@ DEFAULT_PARAMS = {
     "pull_2": 210.0,    # ... down 2
     "so_home": 0.5,     # home win chance in a shootout
     "b2b": 0.97,        # attempt-rate multiplier on the second night of a back-to-back
+    # context / prop effects (1.0 or 0.0 = off; each one kept only if it tested better)
+    "b2b_def": 1.0,     # attempt-rate multiplier for a team whose OPPONENT is on a back-to-back
+    "rest_k": 0.0,      # attempt rate x (1 + rest_k * rest-day edge over the opponent, capped at 2)
+    "travel_k": 0.0,    # attempt rate x (1 - travel_k * time zones crossed / 3) after a 2+ zone move
+    "arena_k": 0.0,     # strength of the home arena scorers' shots-on-goal counting bias
+    "onag_k": 0.0,      # strength of the defence's effect on how many attempts reach the net
+    "pull_k": 0.0,      # scale on the learned chance a starter is pulled after each goal against
+    "blow_k": 0.0,      # in 3+ goal games, ice time tilts away from top players: share x toi^-blow_k
 }
+
+# home arena time zone offsets (hours vs Eastern) for travel
+TZ = {t: 0 for t in ("BOS", "BUF", "CAR", "CBJ", "DET", "FLA", "MTL", "NJD", "NYI", "NYR", "OTT", "PHI", "PIT", "TBL", "TOR", "WSH")}
+TZ.update({t: -1 for t in ("CHI", "DAL", "MIN", "NSH", "STL", "WPG")})
+TZ.update({t: -2 for t in ("CGY", "COL", "EDM", "UTA")})
+TZ.update({t: -3 for t in ("ANA", "LAK", "SEA", "SJS", "VAN", "VGK")})
 
 
 def load_params() -> dict:
@@ -93,6 +107,7 @@ class Inputs:
         self._teams(sh, st, gk, cur)
         self._players(sh, sk, cur)
         self._goalies(sh, gk, cur)
+        self._context(T["games"][T["games"]["date"] < date], sh, gk)
         self.sk_all, self.gk_all = sk, gk
 
     # ------------------------------------------------------------ league
@@ -258,6 +273,34 @@ class Inputs:
         self.goalies = out
         self.gk_log = gk
 
+    # ------------------------------------------------------------ context
+    def _context(self, g, sh, gk):
+        # where each team played last (home team of that game) for travel
+        lg = pd.concat([g[["date", "home"]].assign(team=g["home"]), g[["date", "home"]].assign(team=g["away"])])
+        self.last_loc = lg.sort_values("date").groupby("team")["home"].last().to_dict()
+        # arena scorers: shots-on-goal share of unblocked attempts at a team's home games
+        # vs its road games (both teams' shots), shrunk toward no effect
+        ne = sh[~sh["empty_net"] & ~sh["own_empty"]]
+        arena = np.where(ne["home"], ne["team"], ne["opp"])
+        lg_on = ne["sog"].mean()
+        self.arena, self.onag = {}, {}
+        for t in set(ne["team"]):
+            h = ne[arena == t]
+            r = ne[((ne["team"] == t) | (ne["opp"] == t)) & (arena != t)]
+            if len(h) and len(r):
+                raw = (h["sog"].mean()) / max(r["sog"].mean(), 1e-6)
+                self.arena[t] = 1 + (raw - 1) * len(h) / (len(h) + 3000)
+            a = ne[ne["opp"] == t]
+            self.onag[t] = ((a["sog"].sum() + 2000 * lg_on) / (len(a) + 2000)) / lg_on
+        # chance a starter is pulled right after his k-th goal against (pulled = under 55 minutes)
+        st = gk[gk["starter"]]
+        pulled = st["toi"] < 55
+        ga = st["goals_against"]
+        self.pull_q = np.zeros(12)
+        for k in range(1, 12):
+            reached = (ga >= k).sum()
+            self.pull_q[k] = ((pulled & (ga == k)).sum() / reached) if reached >= 20 else self.pull_q[k - 1]
+
     def starter_probs(self, team: str, date) -> dict[int, float]:
         """Chance each goalie starts: recency-weighted share of the team's last 30
         starts; on the second night of a back-to-back, last night's starter
@@ -299,9 +342,18 @@ def simulate(inp: Inputs, home: str, away: str, n: int = 2000, seed: int = 0,
         g_pick = rng.choice(len(g_ids), size=n, p=np.asarray(g_pr) / sum(g_pr))
         gf = np.array([inp.goalies.get(i, {}).get("factor", 1.0) if i else 1.0 for i in g_ids])[g_pick]
         mult = p["hfa"] if side == "h" else 1 / p["hfa"]
-        last = inp.last_game.get(team)
-        if last is not None and (pd.Timestamp(date or inp.date) - last).days == 1:
+        d0 = pd.Timestamp(date or inp.date)
+        rest = {x: (min((d0 - inp.last_game[x]).days, 4) if inp.last_game.get(x) is not None else 4) for x in (team, opp)}
+        if rest[team] == 1:
             mult *= p["b2b"]
+        if rest[opp] == 1:
+            mult *= p["b2b_def"]
+        mult *= 1 + p["rest_k"] * float(np.clip(rest[team] - rest[opp], -2, 2))
+        prev_loc = inp.last_loc.get(team)
+        if p["travel_k"] and prev_loc and rest[team] <= 2:
+            dz = abs(TZ.get(home, 0) - TZ.get(prev_loc, 0))
+            if dz >= 2:
+                mult *= 1 - p["travel_k"] * dz / 3
         rates, gp = {}, {}
         for s, lr in (("EV", "ev_rate"), ("PP", "pp_rate"), ("SH", "sh_rate")):
             os_ = {"EV": "EV", "PP": "SH", "SH": "PP"}[s]
@@ -310,7 +362,8 @@ def simulate(inp: Inputs, home: str, away: str, n: int = 2000, seed: int = 0,
             gp[s] = np.clip(xs * L["fin"] * gf * p["goal_k"], 0.005, 0.6)
         pen = L["pen_rate"] * tr["pen_taken"] * orr["pen_drawn"]
         ids = [pid for pid in (lineups.get(team) or inp.lineup.get(team, [])) if pid in inp.players]
-        T[side] = {"team": team, "rates": rates, "gp": gp, "pen": pen, "ids": ids,
+        on_mult = inp.arena.get(home, 1.0) ** p["arena_k"] * inp.onag.get(opp, 1.0) ** p["onag_k"]
+        T[side] = {"team": team, "rates": rates, "gp": gp, "pen": pen, "ids": ids, "on_mult": on_mult,
                    "opp_goalies": g_ids, "opp_goalie_pick": g_pick, "opp_goalie_pr": g_pr}
 
     hs = np.zeros(n, int); as_ = np.zeros(n, int)
@@ -352,7 +405,7 @@ def simulate(inp: Inputs, home: str, away: str, n: int = 2000, seed: int = 0,
             g = np.where(pull_opp, L["en_goal"], g)
             goal = att & (rng.random(n) < g)
             idx = np.nonzero(att)[0]
-            ev_log.append((idx, side, st[idx], goal[idx], pull_opp[idx], t))
+            ev_log.append((idx, side, st[idx], goal[idx], pull_opp[idx], t, lead[idx]))
             if side == 0:
                 hs += goal
                 pa = np.where(goal & h_pp, 0, pa)
@@ -415,11 +468,14 @@ def _attribute(inp, T, ev_log, n, rng):
             share[s] /= share[s].sum(1, keepdims=True)
             qbar[s] = (share[s] * q).sum(1)
         fin = np.array([x["fin"] for x in pl])
-        on = np.clip(np.array([x["on"] for x in pl]), 0.3, 0.9)
+        on = np.clip(np.array([x["on"] for x in pl]) * S.get("on_mult", 1.0), 0.3, 0.9)
+        toi_all = np.array([x["toi_ev"] + x["toi_pp"] + x["toi_sh"] for x in pl])
+        bf = (toi_all / max(toi_all.mean(), 1e-6)) ** (-p["blow_k"]) if p["blow_k"] else None
+        ga_cnt = np.zeros(n, int); pulled = np.zeros(n, bool)   # starter pulled mid-game (saves stop)
         aw = {0: use * np.array([x["toi_ev"] * x["a_ev"] for x in pl]) + 1e-6,
               1: use * np.array([x["toi_pp"] * x["a_pp"] for x in pl]) + 1e-6,
               2: use * np.array([x["toi_sh"] * x["a_ev"] for x in pl]) + 1e-6}
-        for idx, sd, st, goal, en, tick in ev_log:
+        for idx, sd, st, goal, en, tick, ld in ev_log:
             if sd != side or not len(idx):
                 continue
             for s in (0, 1, 2):
@@ -428,6 +484,11 @@ def _attribute(inp, T, ev_log, n, rng):
                     continue
                 ii, gg = idx[m], goal[m]
                 sh_ = share[s][ii]
+                if bf is not None:
+                    blow = np.abs(ld[m]) >= 3
+                    if blow.any():
+                        sb = sh_ * bf[None, :]
+                        sh_ = np.where(blow[:, None], sb / sb.sum(1, keepdims=True), sh_)
                 # relative goal odds of each shooter given the team-level outcome
                 rel = q[None, :] / qbar[s][ii][:, None] * fin[None, :]
                 wgt = np.where(gg[:, None], sh_ * rel, sh_ * np.clip(1 - 0.08 * rel, 0.05, None))
@@ -462,10 +523,15 @@ def _attribute(inp, T, ev_log, n, rng):
                                     e["a"].append(int(a[zi]))
                                     break
                         w1[np.arange(len(gi)), a] = 0
-                if True:
-                    keep = ~en[m]
-                    np.add.at(opp_sog_np, ii[keep], is_sog[keep])
-                    np.add.at(opp_ga_np, ii[keep & gg], 1)
+                keep = ~en[m] & ~pulled[ii]
+                np.add.at(opp_sog_np, ii[keep], is_sog[keep])
+                np.add.at(opp_ga_np, ii[keep & gg], 1)
+                if p["pull_k"] and tick < 3300:
+                    gi2 = ii[keep & gg]
+                    if len(gi2):
+                        ga_cnt[gi2] += 1
+                        q_pull = inp.pull_q[np.minimum(ga_cnt[gi2], 11)] * p["pull_k"]
+                        pulled[gi2] |= rng.random(len(gi2)) < q_pull
         out[key] = {"ids": ids, "sog": sog, "goals": goals, "assists": ast,
                     "opp_saves": opp_sog_np - opp_ga_np}
     out["sim0"] = sorted(sim0, key=lambda e: e["t"])

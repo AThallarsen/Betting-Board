@@ -33,6 +33,11 @@ async function api(path) {
 }
 const signed = (v, d = 1) => (v == null ? "–" : (v > 0 ? "+" : "") + Number(v).toFixed(d));
 const ml = (v) => (v == null ? "–" : v > 0 ? "+" + v : String(v));
+// the sim's pick and its win chance; a rounded 50/50 shows the home team
+const favWin = (g, sm) => {
+  const h = Math.round(sm.home_win * 100), a = Math.round(sm.away_win * 100);
+  return a > h ? `${g.away} wins ${a}%` : `${g.home} wins ${h}%`;
+};
 const pct = (v, d = 0) => (v == null ? "–" : (v * 100).toFixed(d) + "%");
 function fmtMetric(v, f) {
   if (v == null) return "–";
@@ -257,7 +262,7 @@ async function renderGames() {
         <div class="num">${spread == null ? "–" : signed(spread)}</div>
         <div class="num">${ml(mlv)}</div>
         <div class="num ${played ? "score" : ""}">${played ? score : simPts ?? "–"}</div></div>`;
-    const simRow = sm ? `<div class="gc-sim"><span>Sim: ${g.away} <b>${sm.away_pts}</b> – ${g.home} <b>${sm.home_pts}</b> · ${g.home} wins ${pct(sm.home_win)} · OT ${pct(sm.ot)}</span><span>${gamePills(g).join(" ")}</span></div>` : "";
+    const simRow = sm ? `<div class="gc-sim"><span>Sim: ${g.away} <b>${sm.away_pts}</b> – ${g.home} <b>${sm.home_pts}</b> · ${favWin(g, sm)} · OT ${pct(sm.ot)}</span><span>${gamePills(g).join(" ")}</span></div>` : "";
     return `<div class="game-card" data-id="${g.game_id}">
       <div class="gc-top"><span>${kickoff(g)}</span><span>${esc(g.venue || "")}</span></div>
       <div class="gc-head"><div></div><div>Puck line</div><div>ML</div><div>${played ? "Final" + (g.outcome && g.outcome !== "REG" ? " " + g.outcome : "") : "Sim goals"}</div></div>

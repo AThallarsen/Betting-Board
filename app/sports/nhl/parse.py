@@ -137,7 +137,7 @@ def parse_game(gid: int, g: dict):
                            "sog": r.get("sog", 0), "ppg": r.get("powerPlayGoals", 0), "blocks": r.get("blockedShots", 0),
                            "hits": r.get("hits", 0), "pim": r.get("pim", 0), "toi": total / 60,
                            "toi_ev": tt.get("evTimeOnIce", total) / 60, "toi_pp": tt.get("ppTimeOnIce", 0) / 60,
-                           "toi_sh": tt.get("shTimeOnIce", 0) / 60})
+                           "toi_sh": tt.get("shTimeOnIce", 0) / 60, "split": bool(tt)})
         for r in pg[side].get("goalies", []):
             secs = _sec(r.get("toi", "0:00"))
             if secs == 0:
@@ -166,6 +166,17 @@ def build_tables(raw: dict[int, dict]) -> dict[str, pd.DataFrame]:
         if len(df):
             df["date"] = pd.to_datetime(df["date"])
             df["season"] = df["game_id"] // 1000000
+    # games where the stats API gave no EV/PP/SH split: use the player's usual share of his ice time
+    sk = out["skaters"]
+    if len(sk) and "split" in sk and not sk["split"].all():
+        ok = sk[sk["split"]]
+        tot = ok.groupby("player_id")["toi"].sum().clip(lower=1e-6)
+        share = pd.DataFrame({c: ok.groupby("player_id")[c].sum() / tot for c in ("toi_pp", "toi_sh")})
+        m = ~sk["split"]
+        sh = share.reindex(sk.loc[m, "player_id"]).fillna(0).to_numpy()
+        sk.loc[m, "toi_pp"] = sk.loc[m, "toi"].to_numpy() * sh[:, 0]
+        sk.loc[m, "toi_sh"] = sk.loc[m, "toi"].to_numpy() * sh[:, 1]
+        sk.loc[m, "toi_ev"] = sk.loc[m, "toi"] - sk.loc[m, "toi_pp"] - sk.loc[m, "toi_sh"]
     # per skater-game unblocked attempts and on-ice-independent shot counts by strength
     s = out["shots"]
     if len(s):

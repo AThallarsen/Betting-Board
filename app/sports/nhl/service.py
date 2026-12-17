@@ -325,7 +325,45 @@ class NHLService:
         top = lambda side: (gl.get(side) or [{}])[0]
         return {"rest_home": self._rest(home, date), "rest_away": self._rest(away, date),
                 "g_home": top("home").get("name"), "gp_home": top("home").get("prob"),
-                "g_away": top("away").get("name"), "gp_away": top("away").get("prob")}
+                "g_away": top("away").get("name"), "gp_away": top("away").get("prob"),
+                "form": {t: self._last15(t, date) for t in (home, away)}, "rk": self._ranks(date, (home, away))}
+
+    def _last15(self, team, date):
+        """Last 15 results before this date, newest first: [goals for, goals against, 1 if OT/SO]."""
+        g = self.cur["games"]
+        g = g[((g["home"] == team) | (g["away"] == team)) & (g["date"] < pd.Timestamp(date))].sort_values("date").tail(15)
+        out = []
+        for _, r in g.iloc[::-1].iterrows():
+            h = r["home"] == team
+            out.append([int(r["home_goals"] if h else r["away_goals"]), int(r["away_goals"] if h else r["home_goals"]),
+                        int(r["outcome"] in ("OT", "SO"))])
+        return out
+
+    def _ranks(self, date, teams):
+        """Season-to-date league ranks (1 = most goals for / fewest against / best win % and goal diff /
+        highest-scoring games) for the given teams."""
+        if not hasattr(self, "_rk_cache"):
+            self._rk_cache = {}
+        if date not in self._rk_cache:
+            g = self.cur["games"]
+            g = g[(g["date"] < pd.Timestamp(date)) & g["home_goals"].notna()]
+            a = pd.DataFrame({"team": pd.concat([g["home"], g["away"]]),
+                              "gf": pd.concat([g["home_goals"], g["away_goals"]]),
+                              "ga": pd.concat([g["away_goals"], g["home_goals"]])})
+            a["w"] = (a["gf"] > a["ga"]).astype(float)
+            t = a.groupby("team").agg(gp=("gf", "size"), gf=("gf", "mean"), ga=("ga", "mean"), w=("w", "mean"))
+            t["gd"], t["tot"] = t["gf"] - t["ga"], t["gf"] + t["ga"]
+            rk = {}
+            for team, r in t.iterrows():
+                rk[team] = {"gp": int(r["gp"]), "gf": round(r["gf"], 2), "ga": round(r["ga"], 2), "tot": round(r["tot"], 2),
+                            "w": round(r["w"], 3), "gd": round(r["gd"], 2)}
+            n = len(t)
+            for col, asc in (("gf", False), ("ga", True), ("w", False), ("gd", False), ("tot", False)):
+                for team, v in t[col].rank(ascending=asc, method="min").items():
+                    rk[team][f"{col}_rk"] = int(v)
+            self._rk_cache[date] = (rk, n)
+        rk, n = self._rk_cache[date]
+        return {"n": n, **{t: rk.get(t) for t in teams}}
 
     def _rest(self, team, date):
         g = self.cur["games"]

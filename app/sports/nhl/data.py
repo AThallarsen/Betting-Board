@@ -36,17 +36,19 @@ def _get(url: str, tries: int = 4):
                 return r.json()
             if r.status_code == 404:
                 return None
+            if r.status_code == 400 and "Unsupported request" in r.text:
+                break  # the stats API's refusal: retrying won't help
         except requests.RequestException as e:  # pragma: no cover - network
             log.warning("GET %s failed: %s", url, e)
         time.sleep(1.5 * (i + 1))
     raise RuntimeError(f"NHL API failed: {url}")
 
 
-def _cached(path: Path, url: str):
+def _cached(path: Path, url: str, tries: int = 4):
     if path.exists():
         with gzip.open(path, "rt") as f:
             return json.load(f)
-    d = _get(url)
+    d = _get(url, tries)
     if d is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with gzip.open(path, "wt") as f:
@@ -85,8 +87,12 @@ def game_files(gid: int) -> dict | None:
     base = CACHE / s / str(gid)
     pbp = _cached(base.with_suffix(".pbp.json.gz"), f"{WEB}/gamecenter/{gid}/play-by-play")
     box = _cached(base.with_suffix(".box.json.gz"), f"{WEB}/gamecenter/{gid}/boxscore")
-    toi = _cached(base.with_suffix(".toi.json.gz"),
-                  f"{STATS}/skater/timeonice?isAggregate=false&isGame=true&limit=-1&cayenneExp=gameId={gid}")
+    try:  # EV/PP/SH split; the stats API sometimes refuses requests, so carry on without it (retried next build)
+        toi = _cached(base.with_suffix(".toi.json.gz"),
+                      f"{STATS}/skater/timeonice?isAggregate=false&isGame=true&limit=-1&cayenneExp=gameId={gid}", tries=2)
+    except RuntimeError:
+        log.warning("no time-on-ice split for game %s; using box-score TOI", gid)
+        toi = None
     if not pbp or not box or pbp.get("gameState") not in DONE:
         return None
     return {"pbp": pbp, "box": box, "toi": (toi or {}).get("data", [])}

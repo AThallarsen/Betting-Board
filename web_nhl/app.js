@@ -842,7 +842,7 @@ const BET_TYPES = { win: "Moneyline", cover: "Puck line", alt_pl: "Alt puck line
   team_total: "Team totals", reg3: "Regulation 3-way" };
 const BF_DEFAULT = { types: ["win", "cover", "total"], game: "", team: "", side: "", minSim: 50, maxSim: 100, minEdge: "", priced: false,
   oddsMin: "", oddsMax: "", rest: "", minGoalie: 0, minTotal: "", maxTotal: "", sort: "p",
-  fw: "10", hitA: "", rkA1: "", rkA2: "", rkB1: "", rkB2: "" };
+  fw: "10", hitA: "", hitB: "", rkA1: "", rkA2: "", rkB1: "", rkB2: "" };
 const ordn = (n) => { if (n == null) return "–"; const s = ["th", "st", "nd", "rd"], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); };
 const FW = { 5: 0, 10: 1, 15: 2 };
 // Recent form + season rank for both teams, as they apply to this bet. Team A = the bet's team (away team for totals /
@@ -855,24 +855,25 @@ function formInfo(b, g, side, isOver) {
   const A = side ? g[side] : g.away, B = side ? g[side === "home" ? "away" : "home"] : g.home;
   const ou = isOver ? "o" : "u", tot = (r) => r[0] + r[1];
   let pa, pb, ta, tb, ka, kb, la, lb;
-  if (b.t === "win") { pa = won; pb = (r) => !won(r); ta = "won"; tb = "lost"; ka = kb = "w"; la = lb = "win %"; }
+  if (b.t === "win") { pa = won; pb = (r) => !won(r); ta = "won"; tb = "opponents beat them"; ka = kb = "w"; la = lb = "win %"; }
   else if (b.t === "reg3" && b.s === "tie") { pa = pb = (r) => r[2] === 1; ta = tb = "went to OT"; ka = kb = "w"; la = lb = "win %"; }
-  else if (b.t === "reg3") { pa = (r) => won(r) && !r[2]; pb = (r) => !won(r) && !r[2]; ta = "won in regulation"; tb = "lost in regulation"; ka = kb = "w"; la = lb = "win %"; }
-  else if (b.t === "cover" || b.t === "alt_pl") { pa = (r) => r[0] - r[1] + l > 0; pb = (r) => r[0] - r[1] < l; ta = `covered ${signed(l)}`; tb = `failed to cover ${signed(-l)}`; ka = kb = "gd"; la = lb = "goal diff"; }
-  else if (b.t === "team_total") { pa = (r) => (isOver ? r[0] > l : r[0] < l); pb = (r) => (isOver ? r[1] > l : r[1] < l); ta = `scored ${ou}${l}`; tb = `allowed ${ou}${l}`; ka = "gf"; kb = "ga"; la = "goals for"; lb = "goals against"; }
+  else if (b.t === "reg3") { pa = (r) => won(r) && !r[2]; pb = (r) => !won(r) && !r[2]; ta = "won in regulation"; tb = "opponents beat them in regulation"; ka = kb = "w"; la = lb = "win %"; }
+  else if (b.t === "cover" || b.t === "alt_pl") { pa = (r) => r[0] - r[1] + l > 0; pb = (r) => r[0] - r[1] < l; ta = `covered ${signed(l)}`; tb = `opponents covered ${signed(l)} against them`; ka = kb = "gd"; la = lb = "goal diff"; }
+  else if (b.t === "team_total") { pa = (r) => (isOver ? r[0] > l : r[0] < l); pb = (r) => (isOver ? r[1] > l : r[1] < l); ta = `scored ${ou}${l}`; tb = `allowed ${ou}${l} goals`; ka = "gf"; kb = "ga"; la = "goals for"; lb = "goals against"; }
   else { pa = pb = (r) => (isOver ? tot(r) > l : tot(r) < l); ta = tb = `games went ${ou}${l}`; ka = kb = "tot"; la = lb = "total goals per game"; }
   const rate = (T, pred) => [5, 10, 15].map((n) => { const a = (F[T] || []).slice(0, n); return [a.filter(pred).length, a.length]; });
   const both = !side;  // game totals / regulation tie: the bet belongs to both teams, so show both teams' rates
-  return { A, B, both, ra: rate(A, pa), rb: both ? rate(B, pb) : null, ta, tb, rkA: R[A]?.[ka + "_rk"], rkB: R[B]?.[kb + "_rk"], la, lb, n: R.n };
+  return { A, B, both, ra: rate(A, pa), rb: rate(B, pb), ta, tb, rkA: R[A]?.[ka + "_rk"], rkB: R[B]?.[kb + "_rk"], la, lb, n: R.n };
 }
 const hitPct = ([h, n]) => (n ? (100 * h) / n : -1);
 function formOk(fi, f) {
   const set = (k) => f[k] != null && f[k] !== "";
-  if (!["hitA", "rkA1", "rkA2", "rkB1", "rkB2"].some(set)) return true;
+  if (!["hitA", "hitB", "rkA1", "rkA2", "rkB1", "rkB2"].some(set)) return true;
   if (!fi) return false;
   const w = FW[f.fw] ?? 1;
   if (set("hitA") && hitPct(fi.ra[w]) < Number(f.hitA)) return false;
-  if (set("hitA") && fi.rb && hitPct(fi.rb[w]) < Number(f.hitA)) return false;
+  if (set("hitA") && fi.both && hitPct(fi.rb[w]) < Number(f.hitA)) return false;
+  if (set("hitB") && !fi.both && hitPct(fi.rb[w]) < Number(f.hitB)) return false;
   if (set("rkA1") && !(fi.rkA >= Number(f.rkA1))) return false;
   if (set("rkA2") && !(fi.rkA <= Number(f.rkA2))) return false;
   if (set("rkB1") && !(fi.rkB >= Number(f.rkB1))) return false;
@@ -986,6 +987,7 @@ async function renderBets() {
     <div class="filters">
       <label>Form window<select id="b-fw">${[["5", "Last 5"], ["10", "Last 10"], ["15", "Last 15"]].map(([v, l]) => opt(v, l, f.fw)).join("")}</select></label>
       <label>Bet hit rate ≥<select id="b-hitA">${opt("", "Any", f.hitA)}${[40, 50, 60, 70, 80, 90, 100].map((v) => opt(v, v + "%", f.hitA)).join("")}</select></label>
+      <label>Opponent allowed rate ≥<select id="b-hitB">${opt("", "Any", f.hitB)}${[40, 50, 60, 70, 80, 90, 100].map((v) => opt(v, v + "%", f.hitB)).join("")}</select></label>
       <label>Team rank from<input id="b-rkA1" type="number" min="1" max="32" value="${esc(f.rkA1)}"></label>
       <label>Team rank to<input id="b-rkA2" type="number" min="1" max="32" value="${esc(f.rkA2)}"></label>
       <label>Opponent rank from<input id="b-rkB1" type="number" min="1" max="32" value="${esc(f.rkB1)}"></label>
@@ -995,6 +997,7 @@ async function renderBets() {
     <div class="note">Sim % = how often the bet won across the simulations (with the game-bet correction where it has tested better; pushes excluded). Market prices come from the free NHL feed (DraftKings) for moneyline, the main puck line and the main total; every other line is sim-only, shown with fair odds. Edge = sim % minus the market's no-vig chance.<br>
       <b>Form &amp; matchup</b> (this season, games before this one): <b>bet hit rate</b> is how often this exact bet would have won in the team's last 5 / 10 / 15 games
       (moneyline = won, puck line = covered the line, team total = scored over/under, regulation = won in regulation). For game totals and the regulation tie it's each team's games, and the filter needs both teams to clear it.
+      <b>Opponent allowed rate</b> is how often the same bet hit <i>against</i> the opponent in its last 5 / 10 / 15 games (team total o2.5 = opponent allowed 3+ goals; moneyline = opponent lost; puck line +1.5 = its opponents covered +1.5).
       <b>Matchup ranks</b> show both sides: the team's rank and its opponent's, using the stat that fits the bet (team total: team's goals for vs opponent's goals against). For game totals and the regulation tie, Team = away and Opponent = home.
       Ranks (1–32): goals for (1 = most), goals against (1 = fewest allowed), win % and goal diff (1 = best), total goals per game (1 = highest-scoring games) — the rank shown on each bet is the one that fits it.</div>
     </details></div>
@@ -1007,7 +1010,7 @@ async function renderBets() {
   upd("b-game", "game"); upd("b-team", "team"); upd("b-side", "side"); upd("b-minSim", "minSim", true, "input"); upd("b-maxSim", "maxSim", true, "input");
   upd("b-minEdge", "minEdge"); upd("b-oddsMin", "oddsMin"); upd("b-oddsMax", "oddsMax"); upd("b-rest", "rest"); upd("b-minGoalie", "minGoalie", true, "input");
   upd("b-minTotal", "minTotal", false, "input"); upd("b-maxTotal", "maxTotal", false, "input"); upd("b-priced", "priced"); upd("b-sort", "sort");
-  upd("b-fw", "fw"); upd("b-hitA", "hitA");
+  upd("b-fw", "fw"); upd("b-hitA", "hitA"); upd("b-hitB", "hitB");
   ["rkA1", "rkA2", "rkB1", "rkB2"].forEach((k) => upd("b-" + k, k, false, "input"));
   $app.querySelectorAll("[data-type]").forEach((c) => c.addEventListener("change", () => {
     f.types = [...$app.querySelectorAll("[data-type]:checked")].map((x) => x.dataset.type); drawBets(G);
@@ -1022,7 +1025,7 @@ async function renderBets() {
 function drawBets(G) {
   const f = S.bf, rows = betRows(G, f);
   const key = { p: (r) => r.p, edge: (r) => r.edge ?? -9, odds: (r) => oddsProb(r.odds), time: (r) => -(gameStart(r.g)?.getTime() || 0),
-    form: (r) => (r.fi ? Math.min(hitPct(r.fi.ra[FW[f.fw] ?? 1]), r.fi.rb ? hitPct(r.fi.rb[FW[f.fw] ?? 1]) : 999) : -9) }[f.sort] || ((r) => r.p);
+    form: (r) => (r.fi ? Math.min(hitPct(r.fi.ra[FW[f.fw] ?? 1]), r.fi.both ? hitPct(r.fi.rb[FW[f.fw] ?? 1]) : 999) : -9) }[f.sort] || ((r) => r.p);
   rows.sort((a, b) => key(b) - key(a));
   const t = tally(rows);
   const box = document.getElementById("betsOut");
@@ -1109,7 +1112,7 @@ function describeFilter(e) {
     if (f.minSim) bits.push(`sim ≥ ${f.minSim}%`); if (f.maxSim < 100) bits.push(`sim ≤ ${f.maxSim}%`);
     if (f.minEdge !== "") bits.push(`edge ≥ ${f.minEdge}%`); if (f.priced) bits.push("priced only");
     if (f.rest) bits.push(f.rest); if (f.minGoalie) bits.push(`goalies ≥ ${f.minGoalie}%`);
-    if (f.hitA) bits.push(`hit L${f.fw} ≥ ${f.hitA}%`);
+    if (f.hitA) bits.push(`hit L${f.fw} ≥ ${f.hitA}%`); if (f.hitB) bits.push(`opp allowed L${f.fw} ≥ ${f.hitB}%`);
     if (f.rkA1 || f.rkA2) bits.push(`team rank ${f.rkA1 || 1}–${f.rkA2 || 32}`); if (f.rkB1 || f.rkB2) bits.push(`opp rank ${f.rkB1 || 1}–${f.rkB2 || 32}`);
   } else {
     bits.push(f.prop || "all props"); if (f.pos) bits.push(f.pos); if (f.team) bits.push(f.team); bits.push(f.mode);
